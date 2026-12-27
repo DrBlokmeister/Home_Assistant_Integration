@@ -371,7 +371,23 @@ def propose(root: Path, output: Path, expected_base: str) -> None:
     if existing:
         print(f"Update already proposed: {existing}")
         return
-    git(root, "push", "origin", f"{metadata['head']}:refs/heads/{branch}")
+    existing_branch = git(root, "ls-remote", "origin", f"refs/heads/{branch}")
+    if existing_branch:
+        # A previous push may have succeeded before PR creation failed.
+        # Only reuse a branch whose ancestry and tree match the tested content.
+        previous = existing_branch.split()[0]
+        if not SHA.fullmatch(previous):
+            fail("Invalid existing proposal commit")
+        git(root, "fetch", "--no-tags", "origin", f"refs/heads/{branch}")
+        if git(root, "rev-parse", "FETCH_HEAD") != previous:
+            fail("Proposal branch moved during verification")
+        git(root, "merge-base", "--is-ancestor", expected_base, previous)
+        if git(root, "rev-parse", f"{previous}^{{tree}}") != git(
+            root, "rev-parse", f"{metadata['head']}^{{tree}}"
+        ):
+            fail("Existing proposal differs from tested content; review required")
+    else:
+        git(root, "push", "origin", f"{metadata['head']}:refs/heads/{branch}")
     notes = output / "update-pr.md"
     notes.write_text(
         f"Merge official {metadata['tag']} ({metadata['upstream']}) into the fork.\n\n"

@@ -358,7 +358,7 @@ class ReleaseSafetyTests(unittest.TestCase):
                 release.os, "environ", {**os.environ, "GITHUB_REPOSITORY": release.FORK}
             ),
             patch.object(release, "verify", return_value=metadata),
-            patch.object(release, "git", side_effect=[self.base, ""]) as calls,
+            patch.object(release, "git", side_effect=[self.base, "", ""]) as calls,
             patch.object(release.subprocess, "check_output", return_value="") as query,
             patch.object(release.subprocess, "run") as commands,
         ):
@@ -381,6 +381,53 @@ class ReleaseSafetyTests(unittest.TestCase):
         self.assertIn("--draft", command)
         self.assertNotIn("--force", push)
         self.assertNotIn("refs/heads/main", push)
+
+    def test_proposal_retry_reuses_identical_pushed_content_without_rewriting(self):
+        metadata = {
+            "version": "4.0.5.1",
+            "upstream": "a" * 40,
+            "head": "c" * 40,
+            "tag": "4.0.5",
+        }
+        with (
+            patch.object(
+                release.os, "environ", {**os.environ, "GITHUB_REPOSITORY": release.FORK}
+            ),
+            patch.object(release, "verify", return_value=metadata),
+            patch.object(
+                release,
+                "git",
+                side_effect=[self.base, "b" * 40, "", "b" * 40, "", "tree", "tree"],
+            ) as calls,
+            patch.object(release.subprocess, "check_output", return_value=""),
+            patch.object(release.subprocess, "run") as commands,
+        ):
+            release.propose(self.root, self.output, self.base)
+        self.assertFalse(any("push" in call.args for call in calls.call_args_list))
+        self.assertEqual(commands.call_args.args[0][:3], ["gh", "pr", "create"])
+
+    def test_proposal_retry_rejects_different_pushed_content(self):
+        metadata = {
+            "version": "4.0.5.1",
+            "upstream": "a" * 40,
+            "head": "c" * 40,
+        }
+        with (
+            patch.object(
+                release.os, "environ", {**os.environ, "GITHUB_REPOSITORY": release.FORK}
+            ),
+            patch.object(release, "verify", return_value=metadata),
+            patch.object(
+                release,
+                "git",
+                side_effect=[self.base, "b" * 40, "", "b" * 40, "", "old", "new"],
+            ),
+            patch.object(release.subprocess, "check_output", return_value=""),
+            patch.object(release.subprocess, "run") as commands,
+            self.assertRaisesRegex(SystemExit, "differs from tested"),
+        ):
+            release.propose(self.root, self.output, self.base)
+        commands.assert_not_called()
 
     def test_publish_wrong_repository_rejected_without_network(self):
         with (

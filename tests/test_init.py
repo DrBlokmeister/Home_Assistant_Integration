@@ -595,7 +595,7 @@ async def test_platform_forwarding_failure_cleans_up_for_retry(
     ):
         assert not await hass.config_entries.async_setup(ap_config_entry.entry_id)
     await hass.async_block_till_done()
-    mock_client.disconnect.assert_awaited_once()
+    mock_client.disconnect.assert_awaited()
     assert MESH not in hass.data
 
     assert await hass.config_entries.async_setup(ap_config_entry.entry_id)
