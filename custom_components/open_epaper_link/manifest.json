@@ -1,38 +1,41 @@
 {
   "domain": "open_epaper_link",
   "name": "OpenEPaperLink",
+  "after_dependencies": [
+    "bluetooth",
+    "recorder"
+  ],
   "bluetooth": [
     {
       "manufacturer_id": 4919
     }
+  ],
+  "categories": [
+    "diy_makers"
   ],
   "codeowners": [
     "@jonasniesner",
     "@g4bri3lDev"
   ],
   "config_flow": true,
-  "dependencies": [
-    "bluetooth",
-    "recorder"
-  ],
   "dhcp": [
     {
       "hostname": "openepaperlink-*"
     }
   ],
-  "documentation": "https://github.com/OpenEPaperLink/Home_Assistant_Integration",
+  "documentation": "https://github.com/DrBlokmeister/Home_Assistant_Integration",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/OpenEPaperLink/Home_Assistant_Integration/issues",
-  "requirements": [
-    "qrcode[pil]==7.4.2",
-    "requests_toolbelt==1.0.0",
-    "websocket-client==1.7.0",
-    "websockets>=14.2",
-    "python-resize-image==1.1.20",
-    "bleak>=1.0.1",
-    "bleak-retry-connector>=3.4.0",
-    "numpy>=1.26.4"
+  "loggers": [
+    "odl_renderer",
+    "oepl",
+    "py_atc_ble_oepl"
   ],
-  "version": "3.0.0"
+  "requirements": [
+    "odl-renderer>=0.5.18,<0.6",
+    "py-atc-ble-oepl==1.1.3",
+    "py-oepl[dither]==1.0.3"
+  ],
+  "version": "4.0.4.1"
 }

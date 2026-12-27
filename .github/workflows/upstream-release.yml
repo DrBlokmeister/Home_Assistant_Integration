@@ -1,36 +1,173 @@
-name: Check official OEPL releases
+name: Gated upstream release
 
 on:
   schedule:
-    - cron: '37 6 * * *'
+    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Check the release without pushing a branch or opening a PR
+        description: Test and prepare only; do not update main or publish
         type: boolean
         default: true
+      publish_current:
+        description: Test/publish the reviewed current base (first release or retry)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: oepl-upstream-release
+  cancel-in-progress: false
 
-permissions: {}
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  propose-update:
-    if: github.repository == 'DrBlokmeister/Home_Assistant_Integration' && github.ref_name == github.event.repository.default_branch
+  prepare:
+    if: github.repository == 'DrBlokmeister/Home_Assistant_Integration' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
+    outputs:
+      changed: ${{ steps.prepare.outputs.changed }}
+      digest: ${{ steps.seal.outputs.digest }}
+      head: ${{ steps.seal.outputs.head }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-          fetch-tags: false
-      - name: Propose the latest stable release
+          persist-credentials: false
+      - name: Save trusted release tooling outside candidate
+        run: cp scripts/upstream_release.py "$RUNNER_TEMP/upstream_release.py"
+      - name: Prepare official candidate without executing candidate code
+        id: prepare
+        env:
+          PUBLISH_CURRENT: ${{ inputs.publish_current }}
+        run: |
+          args=()
+          if [[ "$PUBLISH_CURRENT" == true ]]; then args+=(--publish-current); fi
+          python3 "$RUNNER_TEMP/upstream_release.py" prepare --output "$RUNNER_TEMP/release" "${args[@]}"
+      - name: Package immutable candidate and seal metadata
+        id: seal
+        if: steps.prepare.outputs.changed == 'true'
+        run: |
+          python3 "$RUNNER_TEMP/upstream_release.py" package --output "$RUNNER_TEMP/release"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/release/metadata.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.prepare.outputs.changed == 'true'
+        with:
+          name: prepared-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  compatibility:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ha: ['2026.11.0', '2026.12.2']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: prepared-release
+          path: ${{ runner.temp }}/release
+      - name: Verify sealed metadata and select exact candidate
+        env:
+          EXPECTED_DIGEST: ${{ needs.prepare.outputs.digest }}
+          CANDIDATE: ${{ needs.prepare.outputs.head }}
+        run: |
+          echo "$EXPECTED_DIGEST  $RUNNER_TEMP/release/metadata.json" | sha256sum --check
+          python3 scripts/upstream_release.py verify --output "$RUNNER_TEMP/release" --expected-base "$GITHUB_SHA"
+          git -c core.hooksPath=/dev/null checkout --detach "$CANDIDATE"
+      - name: Install pinned uv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv==0.12.1
+          echo "$RUNNER_TEMP/uv/bin" >> "$GITHUB_PATH"
+      - name: Locked minimum environment
+        run: uv sync --locked --python 3.14.2
+      - name: Manifest, HACS, version and dependency checks
+        run: uv run --locked python scripts/upstream_release.py metadata
+      - name: Prepare current HA compatibility environment
+        if: matrix.ha == '2026.12.2'
+        run: uv --no-config pip install --python .venv/bin/python 'pytest-homeassistant[bluetooth]==2026.12.2' 'homeassistant==2026.12.2'
+      - name: Verify effective HA version and fork version ordering
+        env:
+          EXPECTED_HA: ${{ matrix.ha }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          from importlib.metadata import version
+          from awesomeversion import AwesomeVersion
+          from homeassistant.const import __version__
+          assert version('homeassistant') == os.environ['EXPECTED_HA']
+          assert __version__ == os.environ['EXPECTED_HA']
+          import json
+          with open('scripts/upstream_state.json') as state:
+              upstream = json.load(state)['tag'].removeprefix('v')
+          with open('custom_components/open_epaper_link/manifest.json') as manifest:
+              fork = json.load(manifest)['version']
+          assert AwesomeVersion(fork) > AwesomeVersion(upstream)
+          PY
+      - name: Lint, formatting and type checks
+        run: |
+          .venv/bin/ruff check custom_components tests scripts
+          .venv/bin/ruff format --check custom_components tests scripts
+          .venv/bin/mypy custom_components
+      - name: Offline pipeline regression checks
+        run: .venv/bin/python -m unittest discover -s scripts/tests -v
+      - name: Integration setup, mocked protocol and multi-AP regression
+        run: |
+          test -f tests/test_multi_ap.py
+          # Install the verified archive in an empty component directory.
+          mv custom_components/open_epaper_link "$RUNNER_TEMP/checkout-component"
+          mkdir custom_components/open_epaper_link
+          unzip -q "$RUNNER_TEMP/release/open_epaper_link.zip" -d custom_components/open_epaper_link
+          .venv/bin/python -m pytest -q tests
+      - name: Report compatibility result
+        if: always()
+        env:
+          HA_VERSION: ${{ matrix.ha }}
+          RESULT: ${{ job.status }}
+        run: echo "Home Assistant $HA_VERSION compatibility result $RESULT. Failed gates stop publication; inspect the failed step." >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [prepare, compatibility]
+    if: >-
+      needs.prepare.outputs.changed == 'true' &&
+      needs.compatibility.result == 'success' &&
+      (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: prepared-release
+          path: ${{ runner.temp }}/release
+      - name: Verify sealed inert candidate using trusted tooling
+        env:
+          EXPECTED_DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: |
+          echo "$EXPECTED_DIGEST  $RUNNER_TEMP/release/metadata.json" | sha256sum --check
+          python3 scripts/upstream_release.py verify --output "$RUNNER_TEMP/release" --expected-base "$GITHUB_SHA"
+      - name: Publish verified commit, tag and HACS artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_BRANCH: ${{ github.event.repository.default_branch }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: bash scripts/propose-upstream-release.sh "$GITHUB_REPOSITORY" "$BASE_BRANCH" "$DRY_RUN"
+        run: |
+          gh auth setup-git
+          python3 scripts/upstream_release.py publish --output "$RUNNER_TEMP/release" --expected-base "$GITHUB_SHA"

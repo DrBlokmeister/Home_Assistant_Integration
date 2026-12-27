@@ -1,34 +1,34 @@
 name: Tests
-
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   tests:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Run tests in the supported Home Assistant image
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned uv
         run: |
-          # Pin the rendering libraries used by the pixel-exact snapshots.
-          docker run --rm -i --entrypoint /bin/sh \
-            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
-            ghcr.io/home-assistant/home-assistant:2026.9.4@sha256:3e6710a7ab2a61311d9d899b719f6c3657791c63e8f4942cec4ebc42401d6b76 -eu -s <<'SH'
-          mkdir /tmp/oepl-src
-          cp -R /source/custom_components /source/tests /source/pyproject.toml /source/requirements_test.txt /tmp/oepl-src/
-          cd /tmp/oepl-src
-          export UV_INDEX_STRATEGY=unsafe-best-match
-          uv venv --system-site-packages /tmp/oepl-tests
-          uv pip install --python /tmp/oepl-tests/bin/python -r requirements_test.txt
-          /tmp/oepl-tests/bin/python -c 'import json, subprocess, sys; manifest = json.load(open("custom_components/open_epaper_link/manifest.json")); subprocess.check_call(["uv", "pip", "install", "--python", sys.executable, *manifest["requirements"]])'
-          /tmp/oepl-tests/bin/python -m pytest -q tests/test_*.py
-          /tmp/oepl-tests/bin/python -m pytest -q tests/drawcustom
-          SH
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv==0.12.1
+          echo "$RUNNER_TEMP/uv/bin" >> "$GITHUB_PATH"
+      - name: Locked minimum environment
+        run: uv sync --locked --python 3.14.2
+      - name: Manifest and dependency metadata
+        run: uv run --locked python scripts/upstream_release.py metadata
+      - name: Lint
+        run: uv run --locked ruff check custom_components tests scripts
+      - name: Format
+        run: uv run --locked ruff format --check custom_components tests scripts
+      - name: Type check
+        run: uv run --locked mypy custom_components
+      - name: Pipeline safety checks
+        run: uv run --locked python -m unittest discover -s scripts/tests -v
+      - name: Integration checks
+        run: uv run --locked pytest tests --cov=custom_components/open_epaper_link --cov-report=term-missing
