@@ -155,6 +155,7 @@ def prepare(root: Path, output: Path, publish_current: bool) -> None:
     if json_at(root, upstream, MANIFEST).get("version") != version:
         fail("Official tag and upstream manifest version disagree")
     if not publish_current and upstream == state["sha"]:
+        print(f"Official {tag} at {upstream} is already included in the fork")
         (output / "noop").write_text("Already synchronized\n")
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as handle:
             handle.write("changed=false\n")
@@ -340,6 +341,67 @@ def verify(root: Path, output: Path, expected_base: str) -> dict:
     return metadata
 
 
+def propose(root: Path, output: Path, expected_base: str) -> None:
+    """Open one draft PR for the tested update without changing main or a release."""
+    if os.environ.get("GITHUB_REPOSITORY") != FORK:
+        fail("Proposals are restricted to the configured personal fork")
+    metadata = verify(root, output, expected_base)
+    remote = git(root, "ls-remote", "origin", "refs/heads/main").split()[0]
+    if remote != expected_base:
+        fail("main moved after tests; rerun against the new base")
+    branch = f"upstream-release/{metadata['version']}-{metadata['upstream'][:12]}"
+    existing = subprocess.check_output(
+        [
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            f"repos/{FORK}/pulls",
+            "-f",
+            "state=all",
+            "-f",
+            "base=main",
+            "-f",
+            f"head={FORK.split('/')[0]}:{branch}",
+            "--jq",
+            ".[0].html_url // empty",
+        ],
+        text=True,
+    ).strip()
+    if existing:
+        print(f"Update already proposed: {existing}")
+        return
+    git(root, "push", "origin", f"{metadata['head']}:refs/heads/{branch}")
+    notes = output / "update-pr.md"
+    notes.write_text(
+        f"Merge official {metadata['tag']} ({metadata['upstream']}) into the fork.\n\n"
+        f"Candidate {metadata['head']} passed both Home Assistant compatibility gates, "
+        "including the installed component ZIP. Review the diff and approve PR checks "
+        "if GitHub requests it. Use a merge commit to retain upstream ancestry.\n\n"
+        "After review and merge, publish manually with dry_run=false and "
+        "publish_current=true.\n"
+    )
+    subprocess.run(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--repo",
+            FORK,
+            "--base",
+            "main",
+            "--head",
+            branch,
+            "--draft",
+            "--title",
+            f"Merge official OpenEPaperLink {metadata['tag']}",
+            "--body-file",
+            str(notes),
+        ],
+        check=True,
+    )
+
+
 def publish(root: Path, output: Path, expected_base: str) -> None:
     if os.environ.get("GITHUB_REPOSITORY") != FORK:
         fail("Publication is restricted to the configured personal fork")
@@ -373,6 +435,11 @@ def publish(root: Path, output: Path, expected_base: str) -> None:
         "Requires HA Core 2026.11.0 or later. Tested on 2026.11.0 and 2026.12.2. "
         "Review the README migration and backup notes before upgrading from 3.x. "
         "Keep existing integration entries.\n\n"
+        "Retired 3.x counter/light registry rows, hidden tag devices, and legacy "
+        "storage are retained. The retired features remain unavailable in 4.x. "
+        "Keep a fresh restorable HA backup including Recorder and the original files. "
+        "The 4.x entry/registry migration requires the matching backup to roll back "
+        "to 3.x. Pause image automations and verify APs before resuming writes.\n\n"
         "Automated Home Assistant compatibility, offline protocol "
         "and multi-AP gates passed. "
         "No live Home Assistant deployment or tag writes were performed.\n"
@@ -418,13 +485,16 @@ def publish(root: Path, output: Path, expected_base: str) -> None:
         ],
         check=True,
     )
-    subprocess.run(["gh", "release", "edit", tag, "--draft=false", *common], check=True)
+    subprocess.run(
+        ["gh", "release", "edit", tag, "--draft=false", "--latest", *common], check=True
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("prepare", "metadata", "package", "verify", "publish")
+        "command",
+        choices=("prepare", "metadata", "package", "verify", "propose", "publish"),
     )
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path, default=Path("release-output"))
@@ -440,6 +510,8 @@ def main() -> None:
         package(root, output)
     elif args.command == "verify":
         verify(root, output, args.expected_base)
+    elif args.command == "propose":
+        propose(root, output, args.expected_base)
     else:
         publish(root, output, args.expected_base)
 

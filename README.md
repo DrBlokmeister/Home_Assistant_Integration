@@ -21,11 +21,15 @@ Both can be used side by side.
 
 ## Installation and migration
 
+Follow the [existing-installation upgrade guide](docs/upgrade-from-3.md) before
+replacing a 3.x integration. It covers backups, file replacement, verification
+and rollback for release 4.0.4.2.
+
 For a fresh installation, add `https://github.com/DrBlokmeister/Home_Assistant_Integration` as a [custom integration repository](https://www.home-assistant.io/integrations/marketplace/#custom-repositories) in Marketplace. Check the owner and release before installing. The default listing points to the official project. Where a compatible HACS client is in use, select the same custom repository under **Integration**. For a manual installation, extract the release asset `open_epaper_link.zip` directly into `custom_components/open_epaper_link/` and restart HA. The manifest belongs directly inside that folder.
 
 **Existing installations** share the same domain and directory. Keep a restorable backup of the installation, registries, configuration and exact previous component files. Pause write automations first. Keep all existing **Devices & services** entries. Never install two copies side by side or delete entries to switch sources. If Marketplace requires uninstalling an existing entry, stop and rehearse an entry-preserving switch in an isolated copy. A repository update never installs code on your HA instance by itself.
 
-The upstream 4.x migration rekeys an AP from host to hardware MAC and scopes tag identifiers to their original entry. This fork normalizes tag MAC casing in place, preserving entity IDs and device links, including the earlier `connected_ap` sensor. Previously duplicated registry rows are retained for review. Only one entry presents the tag. Manual AP lists from experimental 3.x branches are not imported. Add each secondary AP separately. Check existing device triggers, as 4.x uses event entities and removes several derived counters and the ATC light. Review the [upstream changelog](CHANGELOG.md). Restoring 3.x can require restoring the matching backup because the registry and entry format have changed.
+The upstream 4.x migration rekeys an AP from host to hardware MAC and scopes tag identifiers to their original entry. This fork normalizes tag MAC casing in place, preserving entity IDs and device links, including the earlier `connected_ap` sensor. Previously duplicated registry rows are retained for review. Only one entry presents the tag. Retired counter/light registry rows and existing tag devices are retained with their settings. The old tag store remains on disk for recovery; 4.x reads current tag data from the APs. Manual AP lists from experimental 3.x branches are not imported. Add each secondary AP separately. Check existing device triggers, as 4.x uses event entities and removes several derived counters and the ATC light. Review the [upstream changelog](CHANGELOG.md). Restoring 3.x can require restoring the matching backup because the registry and entry format have changed.
 
 Before resuming writes, compare the entry, tag devices, entity IDs and disabled entities to the backup. Confirm both APs' sensor states and the image preview using `dry-run: true`. After separate approval, use a single test tag to validate an upload, a radio command, roaming and loss of either AP. Verify split ownership against both AP web interfaces.
 
@@ -42,7 +46,7 @@ The [firmware mesh](https://github.com/OpenEPaperLink/OpenEPaperLink/wiki/Multip
 
 ## Releases and checks
 
-The [release workflow](.github/workflows/upstream-release.yml) checks the latest official stable GitHub release daily at 06:23 UTC and on manual dispatch. Compatible changes are merged with the fork, tested on both Core versions and published from the tested commit. Protected changes or failures stop publication. A separate job verifies the bundle and the component ZIP before pushing. No HA credentials or deployment steps are involved. [Workflow controls and recovery](scripts/README.md) include dry runs and interrupted releases. [GitHub can disable schedules after inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+The [release workflow](.github/workflows/upstream-release.yml) checks the latest official stable GitHub release daily at 06:23 UTC and on manual dispatch. Compatible changes are merged into a candidate, tested on both Core versions and proposed as a draft pull request. After review and merge, a manual release run tests the installed ZIP on both versions before publication. Protected changes or failures stop publication. Separate jobs verify the bundle and component ZIP before proposing an update or publishing an approved release. No HA credentials or deployment steps are involved. [Workflow controls and recovery](scripts/README.md) include dry runs and interrupted releases. [GitHub can disable schedules after inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 
 Run on Linux with Python 3.14 and uv from the repository root.
 
@@ -88,7 +92,7 @@ An Access Point's options have:
 - **Button debounce**: ignore repeated button events within this many seconds. The Access Point repeats a wake-up reason on every check-in.
 - **NFC debounce**: the same for NFC scans.
 
-When a tag is hidden, its device is removed. A tag the Access Point no longer reports can be deleted from its device page.
+When a tag is hidden, its saved device and registry records remain available for recovery. A tag the Access Point no longer reports can be deleted from its device page.
 
 An ATC tag's options have:
 

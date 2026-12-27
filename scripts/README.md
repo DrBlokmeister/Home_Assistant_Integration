@@ -1,4 +1,4 @@
-# Gated upstream release tooling
+# Reviewed upstream updates and releases tooling
 
 The fork follows stable numeric releases from
 `OpenEPaperLink/Home_Assistant_Integration`. `upstream_state.json` pins the last
@@ -9,7 +9,7 @@ that counter in the manifest.
 
 ## Workflow interface
 
-`Gated upstream release` runs daily at 06:23 UTC and supports manual dispatch on
+`Reviewed upstream updates and releases` runs daily at 06:23 UTC and supports manual dispatch on
 `main` in `DrBlokmeister/Home_Assistant_Integration` only:
 
 - `dry_run` defaults to `true`. Preparation, artifact verification and both HA
@@ -18,8 +18,9 @@ that counter in the manifest.
   already reviewed current base, including the first `4.0.4.1` release and a retry
   after an interrupted publication. Run a dry run first, then dispatch with
   `dry_run=false,publish_current=true` to publish.
-- A scheduled run publishes a newer official release automatically only after
-  every gate succeeds. An unchanged official tag is a no-op. No Home Assistant
+- A scheduled run opens a draft update PR only after every compatibility gate
+  succeeds. Review and merge that PR with a merge commit, then use the manual
+  publish-current dispatch to release it. An unchanged official tag is a no-op. No Home Assistant
   installation, reload, AP action or tag write is performed.
 
 Preparation uses trusted scripts from the workflow base, resolves the official
@@ -45,7 +46,10 @@ The current-HA package resolution is explicit but not a second frozen lock; exac
 minimum dependencies remain locked. Update this reviewed matrix when supporting
 new HA versions.
 
-Only the final publishing job receives `contents: write`. It never checks out or
+The proposal job has scoped write permissions to push one candidate branch and
+open a draft PR. It verifies the same sealed artifacts and checks the current
+main base first. Repeated proposals are deduplicated. The final manual publishing
+job has scoped content write permissions. It never checks out or
 executes candidate code. Trusted base tooling validates the sealed metadata,
 bundle ancestry, allowed Git changes and every archive member against Git blobs.
 It checks remote `main` and any existing release tag, then atomically pushes a
