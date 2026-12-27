@@ -598,6 +598,6 @@ async def test_platform_forwarding_failure_cleans_up_for_retry(
     mock_client.disconnect.assert_awaited()
     assert MESH not in hass.data
 
-    assert await hass.config_entries.async_setup(ap_config_entry.entry_id)
+    assert await hass.config_entries.async_reload(ap_config_entry.entry_id)
     await hass.async_block_till_done()
     assert ap_config_entry.state is ConfigEntryState.LOADED
