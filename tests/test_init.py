@@ -507,10 +507,10 @@ async def _register_tag_device(
     return entity.entity_id
 
 
-async def test_hidden_tag_devices_are_removed_at_setup(
+async def test_hidden_tag_devices_are_retained_at_setup(
     hass: HomeAssistant, ap_config_entry: MockConfigEntry, mock_client: AsyncMock
 ) -> None:
-    """A tag hidden by its content mode leaves no unavailable device behind."""
+    """Hiding a tag retains its device and registry identity."""
     ap_config_entry.add_to_hass(hass)
     weather_entity = await _register_tag_device(hass, ap_config_entry, WEATHER_TAG)
     shown_entity = await _register_tag_device(hass, ap_config_entry, TAG_MAC)
@@ -519,16 +519,16 @@ async def test_hidden_tag_devices_are_removed_at_setup(
         hass, ap_config_entry, mock_client, hide_oepl_content_tags=True
     )
 
-    assert _tag_device(hass, ap_config_entry, WEATHER_TAG) is None
-    assert er.async_get(hass).async_get(weather_entity) is None
+    assert _tag_device(hass, ap_config_entry, WEATHER_TAG) is not None
+    assert er.async_get(hass).async_get(weather_entity) is not None
     assert _tag_device(hass, ap_config_entry, TAG_MAC) is not None
     assert er.async_get(hass).async_get(shown_entity) is not None
 
 
-async def test_blacklisted_tag_devices_are_removed_at_setup(
+async def test_blacklisted_tag_devices_are_retained_at_setup(
     hass: HomeAssistant, ap_config_entry: MockConfigEntry, mock_client: AsyncMock
 ) -> None:
-    """Blacklisting a tag removes its device, as it did before 4.0."""
+    """Blacklisting a tag preserves its saved identity and settings."""
     ap_config_entry.add_to_hass(hass)
     await _register_tag_device(hass, ap_config_entry, STATIC_TAG)
 
@@ -536,13 +536,13 @@ async def test_blacklisted_tag_devices_are_removed_at_setup(
         hass, ap_config_entry, mock_client, blacklisted_tags=[STATIC_TAG]
     )
 
-    assert _tag_device(hass, ap_config_entry, STATIC_TAG) is None
+    assert _tag_device(hass, ap_config_entry, STATIC_TAG) is not None
 
 
-async def test_hidden_tag_shows_again_after_its_device_was_removed(
+async def test_hidden_tag_shows_again_with_its_existing_device(
     hass: HomeAssistant, ap_config_entry: MockConfigEntry, mock_client: AsyncMock
 ) -> None:
-    """Switched back to Home Assistant content, the tag gets a device again."""
+    """Showing a hidden tag reuses its saved device and entity records."""
     ap_config_entry.add_to_hass(hass)
     await _register_tag_device(hass, ap_config_entry, WEATHER_TAG)
     await _setup_with_options(
@@ -579,3 +579,25 @@ async def test_only_tags_not_shown_can_be_deleted(
     )
     assert await async_remove_config_entry_device(hass, ap_config_entry, shown) is False
     assert await async_remove_config_entry_device(hass, ap_config_entry, gone) is True
+
+
+async def test_platform_forwarding_failure_cleans_up_for_retry(
+    hass: HomeAssistant, ap_config_entry: MockConfigEntry, mock_client: AsyncMock
+) -> None:
+    """A failed platform import must release the AP session before setup retries."""
+    from custom_components.open_epaper_link.mesh import MESH
+
+    ap_config_entry.add_to_hass(hass)
+    with patch.object(
+        hass.config_entries,
+        "async_forward_entry_setups",
+        side_effect=RuntimeError("fixture"),
+    ):
+        assert not await hass.config_entries.async_setup(ap_config_entry.entry_id)
+    await hass.async_block_till_done()
+    mock_client.disconnect.assert_awaited()
+    assert MESH not in hass.data
+
+    assert await hass.config_entries.async_reload(ap_config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert ap_config_entry.state is ConfigEntryState.LOADED

@@ -194,8 +194,8 @@ async def test_entities_are_rekeyed_not_orphaned(hass: HomeAssistant) -> None:
     assert registry.async_get(ap_state.entity_id).unique_id == f"{ENTRY_ID}_ap_state"
 
 
-async def test_removed_sensors_are_deleted(hass: HomeAssistant) -> None:
-    """The four derived counters are gone; their entities must not linger."""
+async def test_unsupported_sensors_are_retained(hass: HomeAssistant) -> None:
+    """Retired counters retain their registry settings for recovery."""
     entry = MockConfigEntry(domain=DOMAIN, entry_id=ENTRY_ID, version=4)
     entry.add_to_hass(hass)
     registry = er.async_get(hass)
@@ -210,15 +210,24 @@ async def test_removed_sensors_are_deleted(hass: HomeAssistant) -> None:
         "sensor", DOMAIN, f"{TAG}_update_count", config_entry=entry
     )
 
+    for entity in stale:
+        registry.async_update_entity(
+            entity.entity_id,
+            name="Retained counter",
+            disabled_by=er.RegistryEntryDisabler.USER,
+            hidden_by=er.RegistryEntryHider.USER,
+        )
+    before = [registry.async_get(entity.entity_id) for entity in stale]
+    async_migrate_registries(hass, entry)
     async_migrate_registries(hass, entry)
 
-    for entity in stale:
-        assert registry.async_get(entity.entity_id) is None
+    for entity in before:
+        assert registry.async_get(entity.entity_id) == entity
     assert registry.async_get(kept.entity_id) is not None
 
 
-async def test_atc_light_is_deleted(hass: HomeAssistant) -> None:
-    """The light platform is gone in 4.0; the ATC LED entity must not linger."""
+async def test_unsupported_atc_light_is_retained(hass: HomeAssistant) -> None:
+    """Retain the retired ATC light while migrating its supported sensor."""
     entry = MockConfigEntry(domain=DOMAIN, entry_id=ENTRY_ID, version=4)
     entry.add_to_hass(hass)
     registry = er.async_get(hass)
@@ -232,7 +241,7 @@ async def test_atc_light_is_deleted(hass: HomeAssistant) -> None:
 
     async_migrate_registries(hass, entry)
 
-    assert registry.async_get(light.entity_id) is None
+    assert registry.async_get(light.entity_id) == light
     assert registry.async_get(sensor.entity_id) is not None
 
 
@@ -593,3 +602,23 @@ async def test_pre_4_0_entry_retries_until_the_ap_reports_its_mac(
     await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_pre_4_0_tag_store_survives_upgrade_and_reload(
+    hass: HomeAssistant, mock_client: AsyncMock
+) -> None:
+    """The old tag cache remains available with its counters and AP hints."""
+    from homeassistant.helpers.storage import Store
+
+    cache = Store(hass, 1, "open_epaper_link_tags")
+    previous = {
+        "tags": {TAG: {"checkin_count": 47, "connected_ap": "192.0.2.20"}},
+        "discovered_hubs": {"192.0.2.20": {"ip": "192.0.2.20"}},
+    }
+    await cache.async_save(previous)
+    entry = _pre_4_0_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await cache.async_load() == previous

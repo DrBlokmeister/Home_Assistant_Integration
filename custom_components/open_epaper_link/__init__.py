@@ -91,7 +91,11 @@ async def async_setup_entry(
     async_migrate_entry_title(hass, entry, coordinator.ap_name)
 
     entry.runtime_data = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, AP_PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, AP_PLATFORMS)
+    except BaseException:
+        await coordinator.async_shutdown()
+        raise
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 

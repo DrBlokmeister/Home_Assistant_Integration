@@ -167,13 +167,12 @@ def async_migrate_registries(hass: HomeAssistant, entry: ConfigEntry[Any]) -> No
 
 
 def _async_migrate_entities(hass: HomeAssistant, entry: ConfigEntry[Any]) -> None:
-    """Drop removed entities, then re-key whatever remains."""
+    """Keep unsupported rows for recovery and re-key supported entities."""
     registry = er.async_get(hass)
 
     for record in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if record.domain in _REMOVED_PLATFORMS or _removed_sensor_key(record.unique_id):
-            _LOGGER.debug("Removing dropped entity %s", record.entity_id)
-            registry.async_remove(record.entity_id)
+            _LOGGER.debug("Retaining legacy entity %s for recovery", record.entity_id)
             continue
 
         new_unique_id = migrate_unique_id(record.unique_id, entry.entry_id)
