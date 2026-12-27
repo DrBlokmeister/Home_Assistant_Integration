@@ -167,7 +167,9 @@ def test_hyphenated_dry_run_is_accepted() -> None:
 def test_obsolete_keys_are_dropped_not_rejected() -> None:
     """A call carrying keys that no longer apply must still work."""
     validated = _drawcustom(preload_type=1, preload_lut=2, some_future_key="x")
-    assert "preload_type" not in validated
+    assert "some_future_key" not in validated
+    assert validated["preload_type"] == 1
+    assert validated["preload_lut"] == 2
     assert validated["payload"] == PAYLOAD
 
 

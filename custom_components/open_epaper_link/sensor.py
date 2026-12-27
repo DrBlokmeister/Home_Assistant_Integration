@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -23,6 +24,8 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 from oepl import APStatus, Tag
 from oepl.enums import enum_label
 
@@ -313,6 +316,11 @@ async def async_setup_entry(
                 for description in TAG_GEOMETRY_SENSORS
             )
             async_add_entities(
+                ConnectedAPSensor(coordinator, mac)
+                for mac in new
+                if not coordinator.is_ap_display(mac)
+            )
+            async_add_entities(
                 TagBatterySensor(coordinator, mac)
                 for mac in new
                 if not coordinator.is_ap_display(mac)
@@ -426,3 +434,57 @@ class TagBatterySensor(OpenEPaperLinkTagEntity, SensorEntity):
         if tag is None:
             return None
         return _battery_percentage(tag)
+
+
+class ConnectedAPSensor(OpenEPaperLinkTagEntity, SensorEntity):
+    """The current radio, never a guess based on a cached owner."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:access-point-network"
+
+    def __init__(self, coordinator: APCoordinator, mac: str) -> None:
+        super().__init__(coordinator, mac, "connected_ap")
+
+    async def async_added_to_hass(self) -> None:
+        """Age out silent tags even when there are no new WebSocket events."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._expire, timedelta(seconds=30), cancel_on_shutdown=True
+            )
+        )
+
+    @callback
+    def _expire(self, _now: datetime) -> None:
+        if self.coordinator.mesh.route(self._mac).status == "stale":
+            self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """An offline or conflicted radio is itself useful diagnostic data."""
+        return self.tag is not None
+
+    @property
+    def native_value(self) -> str | None:
+        radio = self.coordinator.mesh.route(self._mac).radio
+        return radio.host if radio else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        route = self.coordinator.mesh.route(self._mac)
+        row = route.report
+        return {
+            "status": route.status,
+            "ap_mac": route.radio.ap_mac if route.radio else None,
+            "ap_name": route.radio.ap_name if route.radio else None,
+            "content_ap": route.content.host if route.content else None,
+            "binding_source": row.source if row else None,
+            "binding_last_updated": row.tag.last_seen_at.isoformat()
+            if row and row.tag.last_seen_at
+            else None,
+            "expires_at": dt_util.utc_from_timestamp(row.expires).isoformat()
+            if row
+            else None,
+            "is_external": route.radio is not self.coordinator if route.radio else None,
+            "reported_by": row.ap.host if row else None,
+        }

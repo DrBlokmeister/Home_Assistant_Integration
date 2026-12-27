@@ -150,6 +150,9 @@
       },
       "height": {
         "name": "Wysokość"
+      },
+      "connected_ap": {
+        "name": "Połączony punkt dostępu"
       }
     },
     "image": {
@@ -203,6 +206,12 @@
     },
     "no_release": {
       "message": "Nie znaleziono wydania oprogramowania dla tego punktu dostępowego."
+    },
+    "unsafe_tag_route": {
+      "message": "Nie można wysłać do tagu {mac}. Sprawdź punkt dostępu i ostatnie połączenie ({reason})."
+    },
+    "ap_identity_changed": {
+      "message": "Tożsamość punktu dostępu zmieniła się lub jest już skonfigurowana. Sprawdź jego adres."
     }
   }
 }

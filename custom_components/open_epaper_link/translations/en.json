@@ -350,6 +350,9 @@
       },
       "height": {
         "name": "Height"
+      },
+      "connected_ap": {
+        "name": "Connected AP"
       }
     },
     "image": {
@@ -475,6 +478,12 @@
     },
     "no_release": {
       "message": "No firmware release for this Access Point was found."
+    },
+    "unsafe_tag_route": {
+      "message": "Cannot send to tag {mac}. Check its access point and last check-in ({reason})."
+    },
+    "ap_identity_changed": {
+      "message": "The access point identity changed or is already configured. Verify its address."
     }
   },
   "selector": {

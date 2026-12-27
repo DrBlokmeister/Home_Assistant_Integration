@@ -153,6 +153,9 @@
       },
       "height": {
         "name": "Höhe"
+      },
+      "connected_ap": {
+        "name": "Verbundener Access Point"
       }
     },
     "image": {
@@ -299,6 +302,12 @@
     },
     "no_release": {
       "message": "Für diesen Access Point wurde kein Firmware-Release gefunden."
+    },
+    "unsafe_tag_route": {
+      "message": "Tag {mac} ist nicht erreichbar. Access Point und letzte Meldung prüfen ({reason})."
+    },
+    "ap_identity_changed": {
+      "message": "Die Identität des Access Points hat sich geändert oder ist bereits konfiguriert. Adresse prüfen."
     }
   },
   "services": {

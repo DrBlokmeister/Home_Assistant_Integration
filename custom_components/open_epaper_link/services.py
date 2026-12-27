@@ -153,6 +153,12 @@ SCHEMA_DRAWCUSTOM = vol.Schema(
             vol.Coerce(int), vol.In([0, 90, 180, 270])
         ),
         vol.Optional("dither", default="ordered"): _dither,
+        vol.Optional("preload_type", default=0): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=255)
+        ),
+        vol.Optional("preload_lut", default=0): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=255)
+        ),
         vol.Optional("ttl", default=60): vol.All(vol.Coerce(int), vol.Range(min=0)),
         # No default: left out, the tag keeps the refresh type set for it on
         # the Access Point, which a default would overwrite on every draw.
@@ -161,12 +167,11 @@ SCHEMA_DRAWCUSTOM = vol.Schema(
         vol.Optional("dry-run"): cv.boolean,
         vol.Optional("dry_run"): cv.boolean,
     },
-    # Drop keys that no longer apply, such as preload_type, rather than
-    # failing a call that used to work.
+    # Leave unrelated extra keys harmless for existing action payloads.
     extra=vol.REMOVE_EXTRA,
 )
 
-SCHEMA_SETLED = vol.Schema(
+_SCHEMA_SETLED_FIELDS = vol.Schema(
     {
         **_TARGET_FIELDS,
         vol.Optional("mode", default="flash"): vol.In(["off", "flash"]),
@@ -185,6 +190,24 @@ SCHEMA_SETLED = vol.Schema(
     extra=vol.REMOVE_EXTRA,
 )
 
+
+def _legacy_led_fields(value: dict[str, Any]) -> dict[str, Any]:
+    """Accept the camel-case field names used by pre-4.0 automations.
+
+    Prefer the current spelling if both are supplied.
+    """
+    result = dict(value)
+    for index in (1, 2, 3):
+        for old, new in (
+            (f"flashSpeed{index}", f"flash_speed{index}"),
+            (f"flashCount{index}", f"flash_count{index}"),
+        ):
+            if old in result:
+                result.setdefault(new, result.pop(old))
+    return result
+
+
+SCHEMA_SETLED = vol.All(_legacy_led_fields, _SCHEMA_SETLED_FIELDS)
 SCHEMA_TARGET_ONLY = vol.Schema(_TARGET_FIELDS, extra=vol.REMOVE_EXTRA)
 
 
@@ -310,6 +333,16 @@ async def _async_targets(
             seen.add(value)
             targets.append((entry, None if suffix == "ap" else suffix))
 
+    # A tag can appear through several selected devices/entities. Never send
+    # twice, or choose between conflicting home entries for the same tag.
+    tag_entries: dict[str, str] = {}
+    for entry, mac in targets:
+        if mac is None or not isinstance(entry.runtime_data, APCoordinator):
+            continue
+        if tag_entries.setdefault(mac, entry.entry_id) != entry.entry_id:
+            raise ServiceValidationError(
+                f"Conflicting OpenEPaperLink entries for tag {mac}"
+            )
     if not targets:
         raise ServiceValidationError(
             translation_domain=DOMAIN, translation_key="no_tags_targeted"
@@ -456,6 +489,8 @@ async def _async_tag_canvas(
             coordinator.async_upload_image,
             mac,
             ttl=call.data["ttl"],
+            preload_type=call.data["preload_type"],
+            preload_lut=call.data["preload_lut"],
             lut=call.data.get("refresh_type"),
         ),
         finish=partial(_dither_for_tag, tag_type, call.data["dither"]),

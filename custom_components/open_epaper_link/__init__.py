@@ -22,6 +22,7 @@ from .migration import (
     async_migrate_entry_data,
     async_migrate_entry_title,
     async_migrate_registries,
+    async_normalize_tag_ids,
 )
 from .services import async_redraw_atc, async_register_services
 
@@ -75,8 +76,13 @@ async def async_setup_entry(
         await _async_setup_atc_entry(hass, entry)
         return
 
+    async_normalize_tag_ids(hass, entry)
     coordinator = APCoordinator(hass, entry)
-    await coordinator.async_setup()
+    try:
+        await coordinator.async_setup()
+    except BaseException:
+        await coordinator.async_shutdown()
+        raise
 
     # Re-key the entry onto the AP's own MAC now that we can ask for it. This
     # deliberately happens here rather than in async_migrate_entry: it needs a

@@ -137,13 +137,13 @@ async def test_lone_ap_shows_external_tags(
     assert set(ap_config_entry.runtime_data.data) == {TAG_MAC, EXTERNAL_TAG}
 
 
-async def test_peer_ap_claims_its_own_tags(
+async def test_peer_radio_does_not_replace_registry_owner(
     hass: HomeAssistant,
     ap_config_entry: MockConfigEntry,
     peer_config_entry: MockConfigEntry,
     mock_client: AsyncMock,
 ) -> None:
-    """Once the owning Access Point is added, the other stops claiming its tags."""
+    """Radio ownership changes without rebuilding entities on another entry."""
     ap_config_entry.add_to_hass(hass)
     mock_client.set_tags(
         make_tag(TAG_MAC),
@@ -166,7 +166,9 @@ async def test_peer_ap_claims_its_own_tags(
     await hass.config_entries.async_setup(peer_config_entry.entry_id)
     await hass.async_block_till_done()
 
-    assert EXTERNAL_TAG not in coordinator.data
+    assert EXTERNAL_TAG in coordinator.data
+    assert EXTERNAL_TAG not in peer_config_entry.runtime_data.data
+    assert coordinator.mesh.route(EXTERNAL_TAG).radio is peer_config_entry.runtime_data
 
 
 async def test_all_platforms_create_entities(

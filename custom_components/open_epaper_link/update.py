@@ -25,6 +25,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from oepl import (
+    DEFAULT_REPO,
     OEPLError,
     Release,
     TagFirmware,
@@ -416,8 +417,18 @@ class TagFirmwareUpdate(OpenEPaperLinkTagEntity, UpdateEntity):
         # Indeterminate while waiting its turn and for the tag to check in.
         self._async_progress(None)
         try:
-            async with lock:
-                await self.coordinator.client.updates.update_tag(
+            async with (
+                lock,
+                self.coordinator.mesh.target(
+                    self.coordinator, self._mac, firmware=True
+                ) as target,
+            ):
+                repo = (
+                    target.ap_config.repo if target.ap_config else ""
+                ) or DEFAULT_REPO
+                if repo != self.releases.repo:
+                    raise HomeAssistantError("Tag changed firmware repository")
+                await target.client.updates.update_tag(
                     self._mac,
                     firmware,
                     repo=self.releases.repo,

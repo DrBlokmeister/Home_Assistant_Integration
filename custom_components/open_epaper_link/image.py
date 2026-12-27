@@ -93,7 +93,10 @@ class TagImage(OpenEPaperLinkTagEntity, ImageEntity):
             return self._cached
 
         try:
-            image = await self.coordinator.client.get_image(self._mac)
+            source = self.coordinator.mesh.route(self._mac).content
+            if source is None:
+                return None
+            image = await source.client.get_image(self._mac)
         except (OEPLError, ValueError) as err:
             # ValueError means the Access Point has no tag type for this
             # hardware, so the raw bitmap cannot be interpreted.

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
+from homeassistant.util import dt as dt_util
 from oepl import APConfig, APInfo, OEPLConnectionError, Tag, TagType
 from py_atc_ble_oepl import MANUFACTURER_ID, Chip, DeviceCapabilities
 from pytest_homeassistant.common import MockConfigEntry
@@ -53,13 +54,14 @@ def ap_config_entry() -> MockConfigEntry:
 
 def make_tag(mac: str, **overrides: object) -> Tag:
     """Build a tag the way the Access Point reports one."""
+    now = int(dt_util.utcnow().timestamp())
     data = {
         "mac": mac,
         "alias": "",
         "hwType": 0x01,
-        "lastseen": 1786547776,
-        "nextupdate": 1786551376,
-        "nextcheckin": 1786549576,
+        "lastseen": now - 10,
+        "nextupdate": now + 3600,
+        "nextcheckin": now + 300,
         "pending": 0,
         "contentMode": 25,
         "LQI": 120,
@@ -70,7 +72,7 @@ def make_tag(mac: str, **overrides: object) -> Tag:
         "capabilities": 0x04,
         "updatecount": 90,
         "isexternal": False,
-        "apip": "",
+        "apip": "0.0.0.0",
         "ver": 1,
         "hash": "abc",
     }
@@ -158,6 +160,7 @@ def mock_client() -> Generator[AsyncMock]:
             instance.get_sysinfo.return_value = APInfo.from_dict(
                 {"alias": "Kitchen AP", "env": "ESP32_S3", "buildversion": "31"}
             )
+            instance.get_tag = AsyncMock(side_effect=lambda mac: instance.tags.get(mac))
             instance.get_tag_type.return_value = make_tag_type()
             instance.get_ap_mac.return_value = {
                 AP_HOST: AP_MAC,

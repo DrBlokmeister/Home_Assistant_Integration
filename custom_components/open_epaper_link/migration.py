@@ -219,3 +219,45 @@ def _async_migrate_devices(hass: HomeAssistant, entry: ConfigEntry[Any]) -> None
 
         if changed:
             registry.async_update_device(device.id, new_identifiers=new_identifiers)
+
+
+@callback
+def async_normalize_tag_ids(hass: HomeAssistant, entry: ConfigEntry[Any]) -> None:
+    """Canonicalize legacy mixed-case EUI-64s without changing entity IDs.
+
+    Version 5 already scopes identifiers to an entry, but older clients kept
+    the casing supplied by the AP. Scope this repair to AP tag rows only.
+    Leave colliding rows intact for manual reconciliation.
+    """
+    prefix = f"{entry.entry_id}_"
+    registry = er.async_get(hass)
+    for record in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
+        if record.platform != DOMAIN or not record.unique_id.startswith(prefix):
+            continue
+        mac, _, key = record.unique_id.removeprefix(prefix).partition("_")
+        if not key or not re.fullmatch("[a-fA-F0-9]{16}", mac) or mac.upper() == mac:
+            continue
+        new_id = f"{prefix}{mac.upper()}_{key}"
+        if registry.async_get_entity_id(record.domain, DOMAIN, new_id):
+            _LOGGER.warning("Keeping conflicting tag entity %s", record.entity_id)
+            continue
+        registry.async_update_entity(record.entity_id, new_unique_id=new_id)
+
+    devices = dr.async_get(hass)
+    for device in list(dr.async_entries_for_config_entry(devices, entry.entry_id)):
+        updated = set(device.identifiers)
+        for domain, value in device.identifiers:
+            if domain != DOMAIN or not value.startswith(prefix):
+                continue
+            mac = value.removeprefix(prefix)
+            if not re.fullmatch("[a-fA-F0-9]{16}", mac) or mac.upper() == mac:
+                continue
+            canonical = (DOMAIN, f"{prefix}{mac.upper()}")
+            other = devices.async_get_device_by_identifier(canonical, entry.entry_id)
+            if other and other.id != device.id:
+                _LOGGER.warning("Keeping conflicting tag device %s", device.id)
+                continue
+            updated.discard((domain, value))
+            updated.add(canonical)
+        if updated != device.identifiers:
+            devices.async_update_device(device.id, new_identifiers=updated)

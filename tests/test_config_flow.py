@@ -6,6 +6,7 @@ had none at all.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -503,3 +504,133 @@ async def test_options_keep_an_ignored_tag_the_access_point_forgot(
     )
 
     assert set(_tag_choices(result)) == {TAG_MAC, IGNORED_TAG}
+
+
+# ---------------------------------------------------------------------------
+# AP identity and reused addresses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mac",
+    ["", "not-a-mac", "000000000000", "ffffffffffff", "aabbcc"],
+)
+async def test_dhcp_rejects_invalid_ap_identity(hass: HomeAssistant, mac: str) -> None:
+    """Invalid DHCP identities cannot create or modify entries."""
+    info = DhcpServiceInfo(ip=AP_HOST, hostname="openepaperlink-test", macaddress=mac)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_DHCP}, data=info
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "cannot_connect"
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+
+async def test_dhcp_does_not_replace_known_ap_on_reused_ip(hass: HomeAssistant) -> None:
+    """An old AP's entry must survive a different AP taking its lease."""
+    old_mac = "aa:bb:cc:dd:ee:11"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=old_mac,
+        data={CONF_HOST: AP_HOST, CONF_AP_MAC: old_mac},
+        version=5,
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_DHCP}, data=DHCP_INFO
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_ap"
+    assert entry.unique_id == old_mac
+    assert entry.data[CONF_AP_MAC] == old_mac
+
+
+async def test_confirm_rejects_changed_ap_identity(
+    hass: HomeAssistant, mock_ap: AsyncMock
+) -> None:
+    """A different device answering after discovery cannot be added."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_DHCP}, data=DHCP_INFO
+    )
+    mock_ap.get_ap_mac.return_value = "aa:bb:cc:dd:ee:11"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+
+async def test_manual_adopts_legacy_entry(
+    hass: HomeAssistant, mock_ap: AsyncMock
+) -> None:
+    """Manual setup also adopts a host-keyed legacy entry."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=AP_HOST, data={CONF_HOST: AP_HOST}, version=4
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: AP_HOST}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.unique_id == dr.format_mac(AP_MAC)
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def test_manual_rejects_invalid_probe_identity(
+    hass: HomeAssistant, mock_ap: AsyncMock
+) -> None:
+    """A placeholder identity from an HTTP endpoint is not an AP."""
+    mock_ap.get_ap_mac.return_value = "00:00:00:00:00:00"
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: AP_HOST}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_manual_probe_times_out(hass: HomeAssistant, mock_ap: AsyncMock) -> None:
+    """An unresponsive endpoint cannot hold a flow open indefinitely."""
+
+    async def never_answers() -> None:
+        await asyncio.sleep(10)
+
+    mock_ap.get_sysinfo.side_effect = never_answers
+    with patch("custom_components.open_epaper_link.config_flow._PROBE_TIMEOUT", 0.01):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_HOST: AP_HOST}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_manual_does_not_bind_same_host_to_different_ap(
+    hass: HomeAssistant, mock_ap: AsyncMock
+) -> None:
+    """Manual setup cannot silently reuse a different AP's configured host."""
+    old_mac = "aa:bb:cc:dd:ee:11"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=old_mac,
+        data={CONF_HOST: AP_HOST, CONF_AP_MAC: old_mac},
+        version=5,
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: AP_HOST}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert entry.unique_id == old_mac
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1

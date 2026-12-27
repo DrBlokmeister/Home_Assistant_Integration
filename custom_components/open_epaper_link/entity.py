@@ -122,7 +122,10 @@ class OpenEPaperLinkTagEntity(OpenEPaperLinkEntity):
     @property
     def available(self) -> bool:
         """Whether the Access Point is connected and still knows this tag."""
-        return self.coordinator.online and self.tag is not None
+        return self.tag is not None and (
+            self.coordinator.online
+            or self.coordinator.mesh.route(self._mac).radio is not None
+        )
 
 
 @callback

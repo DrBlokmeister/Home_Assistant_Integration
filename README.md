@@ -1,9 +1,10 @@
-# OpenEPaperLink integration for Home Assistant
+# OpenEPaperLink for Home Assistant · multi-AP fork
 
-[![GitHub release (latest by date)](https://img.shields.io/github/v/release/OpenEPaperLink/Home_Assistant_Integration?style=for-the-badge)](https://github.com/OpenEPaperLink/Home_Assistant_Integration/releases)
-[![GitHub issues](https://img.shields.io/github/issues/OpenEPaperLink/Home_Assistant_Integration?style=for-the-badge)](https://github.com/OpenEPaperLink/Home_Assistant_Integration/issues)
+[Latest fork release](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/latest) · [Compatibility runs](https://github.com/DrBlokmeister/Home_Assistant_Integration/actions/workflows/upstream-release.yml) · [Official integration](https://github.com/OpenEPaperLink/Home_Assistant_Integration)
 
-Control and monitor electronic shelf labels (ESLs) running [OpenEPaperLink](https://github.com/OpenEPaperLink/OpenEPaperLink) firmware from Home Assistant: draw images on them, react to their buttons and NFC, and keep their firmware up to date.
+This independent fork builds on the official OpenEPaperLink integration under its [Apache 2.0 license](LICENSE). It keeps one set of tag entities when a label moves between access points (APs). A **Connected AP** sensor reports the last confirmed radio and explains why a command is blocked. The existing `open_epaper_link` domain and action names are retained.
+
+The [upstream pin](scripts/upstream_state.json) records the exact official release. Fork versions append a numeric revision to that version. For example, `4.0.4.1` is revision 1 of official `4.0.4`. The current test matrix covers HA Core 2026.11.0 and 2026.12.2 with synthetic APs. Physical radio behavior and migration between Marketplace sources need separate validation.
 
 ## Requirements
 
@@ -18,21 +19,42 @@ Both can be used side by side.
 > - [**Core integration**](https://www.home-assistant.io/integrations/opendisplay): send images with the `upload_image` action
 > - [**Custom integration**](https://github.com/OpenDisplay/Home_Assistant_Integration): full support, including the `drawcustom` action
 
-## Installation
+## Installation and migration
 
-### Marketplace (recommended)
+For a fresh installation, add `https://github.com/DrBlokmeister/Home_Assistant_Integration` as a [custom integration repository](https://www.home-assistant.io/integrations/marketplace/#custom-repositories) in Marketplace. Check the owner and release before installing. The default listing points to the official project. Where a compatible HACS client is in use, select the same custom repository under **Integration**. For a manual installation, extract the release asset `open_epaper_link.zip` directly into `custom_components/open_epaper_link/` and restart HA. The manifest belongs directly inside that folder.
 
-OpenEPaperLink is in the Home Assistant Marketplace. Open it under **Settings → Marketplace**, search for OpenEPaperLink and select **Install**, or use this button:
+**Existing installations** share the same domain and directory. Keep a restorable backup of the installation, registries, configuration and exact previous component files. Pause write automations first. Keep all existing **Devices & services** entries. Never install two copies side by side or delete entries to switch sources. If Marketplace requires uninstalling an existing entry, stop and rehearse an entry-preserving switch in an isolated copy. A repository update never installs code on your HA instance by itself.
 
-[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=OpenEPaperLink&repository=Home_Assistant_Integration)
+The upstream 4.x migration rekeys an AP from host to hardware MAC and scopes tag identifiers to their original entry. This fork normalizes tag MAC casing in place, preserving entity IDs and device links, including the earlier `connected_ap` sensor. Previously duplicated registry rows are retained for review. Only one entry presents the tag. Manual AP lists from experimental 3.x branches are not imported. Add each secondary AP separately. Check existing device triggers, as 4.x uses event entities and removes several derived counters and the ATC light. Review the [upstream changelog](CHANGELOG.md). Restoring 3.x can require restoring the matching backup because the registry and entry format have changed.
 
-If you installed it through HACS before, Home Assistant moves it to the Marketplace automatically when you update to 2026.11.
+Before resuming writes, compare the entry, tag devices, entity IDs and disabled entities to the backup. Confirm both APs' sensor states and the image preview using `dry-run: true`. After separate approval, use a single test tag to validate an upload, a radio command, roaming and loss of either AP. Verify split ownership against both AP web interfaces.
 
-### Manual
+## Multi-AP routing
 
-1. Download the source code of the [latest release](https://github.com/OpenEPaperLink/Home_Assistant_Integration/releases/latest).
-2. Copy its `custom_components/open_epaper_link` folder into your [`custom_components` folder](https://developers.home-assistant.io/docs/creating_integration_file_structure/#where-home-assistant-looks-for-integrations).
-3. Restart Home Assistant.
+Configure one entry per AP. Each has its own WebSocket, settings, retry lifecycle and MAC identity. Manual setup also works across VLANs. Peer announcements trigger automatic probes only on the reporting AP's private IPv4 /24. No address learned solely from a tag becomes a destination. The tag's original entry and its device link stay stable as it roams.
+
+The [firmware mesh](https://github.com/OpenEPaperLink/OpenEPaperLink/wiki/Multiple-Access-Points) replicates tag rows. **Connected AP** shows the host of the AP with direct radio evidence. Its attributes include AP name and MAC, content AP, reporting host, source (`get_db` for a snapshot or `client` for a library callback), last check-in, expiry and status. An external row alone cannot authorize a command. An unknown state can indicate a missing, conflicting, stale, disconnected or unconfirmed radio. Check AP clocks, allow another tag check-in and verify both entries before retrying.
+
+- Freshness ends ten minutes after the expected check-in, at most one hour after the last radio report. The sensor checks expiry every 30 seconds. Writes check immediately. Stale or future records, ambiguous local claims, a changed identity and disconnected routes fail closed. A lost session or uncertain write requires a newer check-in.
+- Radio commands and LEDs use the confirmed local AP. Images, aliases, refresh and clear-pending use the unique current content owner, which may be a peer reporting the same radio. Unknown or competing owners block those writes. Tag firmware additionally requires the radio and owner to coincide and the firmware source to agree. Built-in displays use the verified AP identified by their hardware address.
+- Writes are serialized by tag and rechecked immediately before transport. Read preflight has two attempts of up to five seconds per AP. A repeated upload is blocked, including retries made inside the protocol library. No fallback broadcast occurs. Bluetooth-only entries retain their own paths.
+- Existing `drawcustom` payloads can use `dry-run`, `preload_type`, `preload_lut` and numeric refresh settings. The old LED spellings `flashSpeed1` and `flashCount1` through segment 3 remain supported.
+
+## Releases and checks
+
+The [release workflow](.github/workflows/upstream-release.yml) checks the latest official stable GitHub release daily at 06:23 UTC and on manual dispatch. Compatible changes are merged with the fork, tested on both Core versions and published from the tested commit. Protected changes or failures stop publication. A separate job verifies the bundle and the component ZIP before pushing. No HA credentials or deployment steps are involved. [Workflow controls and recovery](scripts/README.md) include dry runs and interrupted releases. [GitHub can disable schedules after inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+
+Run on Linux with Python 3.14 and uv from the repository root.
+
+```sh
+uv sync --locked
+uv run --locked ruff check custom_components tests scripts
+uv run --locked ruff format --check custom_components tests scripts
+uv run --locked mypy custom_components
+uv run --locked python scripts/upstream_release.py metadata
+uv run --locked python -m unittest discover -s scripts/tests
+uv run --locked pytest -q tests
+```
 
 ## Setup
 
@@ -42,7 +64,7 @@ Access Points are discovered automatically on your network and show up under **S
 
 [![Add Integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start?domain=open_epaper_link)
 
-Each Access Point is its own entry, so you can add as many as you have. In a mesh, each tag belongs to the Access Point it is connected to, and the other Access Points of the mesh are offered for setup once one of them is added.
+Add each Access Point once. The original entry owns the registry record even when a different AP serves the tag.
 
 If an Access Point changes its address, use **Reconfigure** on its entry.
 
@@ -175,8 +197,6 @@ The older `open_epaper_link.force_refresh`, `clear_pending`, `reboot_tag`, `scan
 
 Set the Access Point's [**Shorten latency during config**](https://github.com/OpenEPaperLink/OpenEPaperLink/wiki/Tag-protocol-timing#shorten-latency-during-config) setting to `no` in its web interface. Home Assistant keeps a connection to the Access Point open, which the Access Point treats as being configured. With the setting on `yes`, tags then check in every 40 seconds instead of sleeping for their configured time, and drain their batteries.
 
-## Contributing
+## Attribution and support
 
-- Feature requests and bug reports are welcome. Please [open an issue](https://github.com/OpenEPaperLink/Home_Assistant_Integration/issues). For a bug, attach the diagnostics from the Access Point or tag's **⋮** menu in **Settings → Devices & services → OpenEPaperLink**. Addresses, MACs and Wi-Fi names are redacted.
-- Pull requests are encouraged.
-- Join the [OpenEPaperLink Discord](https://discord.com/invite/eRUHt4u5CZ) (`#home_assistant` and `#atc_ble_oepl`) to discuss ideas and get help.
+The upstream project maintains the [official integration](https://github.com/OpenEPaperLink/Home_Assistant_Integration) and [py-oepl](https://github.com/OpenEPaperLink/py-oepl). This fork modifies routing, identity handling, service compatibility and release automation. Check issues against the unmodified upstream version before reporting them upstream. Remove network identifiers and credentials from diagnostics before sharing.

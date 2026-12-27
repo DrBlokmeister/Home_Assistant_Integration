@@ -150,6 +150,9 @@
       },
       "height": {
         "name": "Altura"
+      },
+      "connected_ap": {
+        "name": "Ponto de acesso ligado"
       }
     },
     "image": {
@@ -203,6 +206,12 @@
     },
     "no_release": {
       "message": "Não foi encontrada nenhuma versão de firmware para este Access Point."
+    },
+    "unsafe_tag_route": {
+      "message": "Não foi possível enviar para a etiqueta {mac}. Verifique o ponto de acesso e a última ligação ({reason})."
+    },
+    "ap_identity_changed": {
+      "message": "A identidade do ponto de acesso mudou ou já está configurada. Verifique o endereço."
     }
   }
 }

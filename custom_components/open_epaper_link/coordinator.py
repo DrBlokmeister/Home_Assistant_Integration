@@ -5,21 +5,26 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from epaper_dithering import DitherMode
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryError,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
 )
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from oepl import (
@@ -58,6 +63,7 @@ from .const import (
     SIGNAL_ENTRIES_CHANGED,
     SIGNAL_TAG_INTERACTION,
 )
+from .mesh import MESH, Mesh, guard_request, normalized, peer_address, valid_ap_mac
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -100,8 +106,7 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     translates those callbacks into Home Assistant state.
 
     One coordinator per config entry, one config entry per AP. Mesh setups add
-    an entry per AP and each claims a disjoint set of tags -- see
-    :meth:`owns_tag`.
+    an entry per AP. Registry ownership is independent of the current radio.
     """
 
     config_entry: APConfigEntry
@@ -120,12 +125,20 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         self.host: str = entry.data[CONF_HOST]
         # An entry made before 4.0 has no MAC yet; async_setup asks the AP.
         self.ap_mac: str = entry.data.get(CONF_AP_MAC, "")
-        self.client = OEPLClient(self.host, session=async_get_clientsession(hass))
+        self.client = OEPLClient(
+            self.host,
+            session=async_create_clientsession(hass, middlewares=(guard_request,)),
+        )
 
         self.ap_info: APInfo | None = None
         self.ap_config: APConfig | None = None
         self.ap_status: APStatus | None = None
         self.online = False
+        self.mesh = hass.data.setdefault(MESH, Mesh(hass))
+        self.mesh.pending.add(entry.entry_id)
+        self._standby = False
+        self._reloading = False
+        self._session = 0
 
         # Only definitions the AP actually served. A miss is not remembered,
         # so the next lookup asks again rather than failing until a reload.
@@ -156,6 +169,8 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         """
         return (
             bool(self.config_entry.options.get(OPT_HIDE_OEPL_CONTENT_TAGS, False))
+            # A remote row alone cannot tell us what the managing AP displays.
+            and tag.content_mode != ContentMode.REMOTE_AP
             and int(tag.content_mode) not in _HA_CONTENT_MODES
             and tag.hw_type not in _AP_DISPLAY_HW_TYPES
             and not self.is_ap_display(tag.mac)
@@ -181,37 +196,81 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         Assistant retries with backoff rather than leaving a broken entry.
         """
         try:
-            self.ap_info = await self.client.get_sysinfo()
-            self.ap_config = await self.client.get_ap_config()
-            tags = await self.client.get_tags()
-            if not self.ap_mac:
-                self.ap_mac = dr.format_mac(await self.client.get_ap_mac())
-        except OEPLError as err:
-            raise ConfigEntryNotReady(
-                translation_domain=DOMAIN,
-                translation_key="ap_cannot_connect",
-                translation_placeholders={"host": self.host, "error": str(err)},
-            ) from err
+            async with asyncio.timeout(30):
+                self.ap_info = await self.client.get_sysinfo()
+                identity = valid_ap_mac(await self.client.get_ap_mac())
+                if not identity or (self.ap_mac and self.ap_mac != identity):
+                    raise ConfigEntryError(
+                        translation_domain=DOMAIN, translation_key="ap_identity_changed"
+                    )
+                if any(
+                    sibling.entry_id != self.config_entry.entry_id
+                    and sibling.data.get(CONF_AP_MAC) == identity
+                    for sibling in self.hass.config_entries.async_entries(DOMAIN)
+                ) or any(ap.ap_mac == identity for ap in self.mesh.members.values()):
+                    raise ConfigEntryError(
+                        translation_domain=DOMAIN, translation_key="ap_identity_changed"
+                    )
+                self.ap_mac = identity
+                self.ap_config = await self.client.get_ap_config()
+                tags = await self.client.get_tags()
+                self.online = True
+        except (OEPLError, TimeoutError) as err:
+            # Keep registered entities available for a peer's reports even
+            # when their original AP is offline during a cold start.
+            if not self.ap_mac or not any(
+                other.entry_id != self.config_entry.entry_id and CONF_HOST in other.data
+                for other in self.hass.config_entries.async_entries(DOMAIN)
+            ):
+                raise ConfigEntryNotReady(
+                    translation_domain=DOMAIN,
+                    translation_key="ap_cannot_connect",
+                    translation_placeholders={"host": self.host, "error": str(err)},
+                ) from err
+            tags = []
+            self._standby = True
 
-        # The round trip above proves the Access Point is reachable. Waiting
-        # for the WebSocket to report a connection instead would leave every
-        # entity unavailable until it opens, and permanently so on a setup
-        # where HTTP works but the socket does not.
-        self.online = True
-
+        if any(ap.ap_mac == self.ap_mac for ap in self.mesh.members.values()):
+            raise ConfigEntryError(
+                translation_domain=DOMAIN, translation_key="ap_identity_changed"
+            )
+        self.mesh.pending.discard(self.config_entry.entry_id)
+        self.mesh.members[self.config_entry.entry_id] = self
+        for raw in tags:
+            if (tag := normalized(raw)) is not None:
+                self.mesh.home(tag.mac, self)
+                self.mesh.observe(self, tag, "get_db")
         # Before any platform builds an entity: tag devices link to the Access
         # Point through via_device_id, and resolving that raises if the parent
         # is not registered yet.
         self._async_register_ap_device()
 
-        self._async_remove_hidden_tag_devices(tags)
-        visible = self._visible_tags(tags)
+        self._async_remove_hidden_tag_devices(
+            [
+                self._current_tag(mac)
+                for mac, rows in self.mesh.rows.items()
+                if rows
+                and self.mesh.homes.get(mac) == self.config_entry.entry_id
+                and (
+                    mac in self.blacklisted_tags
+                    or self.mesh.route(mac).content is not None
+                )
+            ]
+        )
+        visible = self._visible_tags()
         # Entities read tag geometry and hardware names synchronously when
         # building device info, so the definitions have to be in hand first.
+        self.data = visible
         await self._async_prefetch_tag_types(visible.values())
-        self.async_set_updated_data(visible)
+        self.async_set_updated_data(self._visible_tags())
 
         self._unsubs = [
+            async_track_time_interval(
+                self.hass,
+                self._retry_offline,
+                timedelta(seconds=60),
+                cancel_on_shutdown=True,
+            ),
             self.client.on_tag_update(self._handle_tag_update),
             self.client.on_ap_status(self._handle_ap_status),
             self.client.on_connection_change(self._handle_connection_change),
@@ -229,6 +288,12 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
 
     async def async_shutdown(self) -> None:
         """Close the WebSocket and drop callbacks."""
+        self.online = False
+        self.mesh.disconnect(self)
+        self.mesh.members.pop(self.config_entry.entry_id, None)
+        self.mesh.pending.discard(self.config_entry.entry_id)
+        if not self.mesh.members and not self.mesh.pending:
+            self.hass.data.pop(MESH, None)
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -240,33 +305,8 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     # ------------------------------------------------------------------
 
     def owns_tag(self, tag: Tag) -> bool:
-        """Return True if this entry should expose *tag*.
-
-        Every AP in a mesh reports its peers' tags too, flagged ``isexternal``
-        with ``apip`` naming the owner. Filtering all external tags would hide
-        them entirely from someone who only added one AP of several, so an
-        entry claims a tag unless some *other loaded entry* owns it natively.
-        """
-        if not tag.is_external:
-            return True
-        return not self._other_entry_owns(tag.ap_ip)
-
-    def _other_entry_owns(self, ap_ip: str) -> bool:
-        """Return True if another active entry is the Access Point at *ap_ip*.
-
-        An entry setting up counts as active: it announces itself at the end of
-        its own setup, before Home Assistant has marked it loaded, and it
-        plainly owns its own tags by then.
-        """
-        if not ap_ip:
-            return False
-        return any(
-            entry.entry_id != self.config_entry.entry_id
-            and entry.data.get(CONF_HOST) == ap_ip
-            and entry.state
-            in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
-        )
+        """The registry anchor never follows a roaming radio."""
+        return self.mesh.home(tag.mac, self) == self.config_entry.entry_id
 
     def _shows(self, tag: Tag) -> bool:
         """Whether this entry exposes *tag*."""
@@ -301,14 +341,41 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
             if device is not None:
                 registry.async_remove_device(device.id)
 
-    def _visible_tags(self, tags: list[Tag]) -> dict[str, Tag]:
-        """Filter *tags* down to the ones this entry exposes."""
-        return {tag.mac: tag for tag in tags if self._shows(tag)}
+    def _visible_tags(self) -> dict[str, Tag]:
+        """Retain a single entity set, even when peer databases overlap."""
+        visible = {}
+        for mac, rows in self.mesh.rows.items():
+            if not rows or self.mesh.homes.get(mac) != self.config_entry.entry_id:
+                continue
+            tag = self._current_tag(mac)
+            if self._shows(tag):
+                visible[mac] = tag
+        return visible
+
+    def _current_tag(self, mac: str) -> Tag:
+        rows = self.mesh.rows[mac]
+        route = self.mesh.route(mac)
+        if route.radio and route.report:
+            tag = route.report.tag
+            if route.content and route.content is not route.radio:
+                owner = rows[route.content.config_entry.entry_id].tag
+                return replace(
+                    tag,
+                    alias=owner.alias,
+                    content_mode=owner.content_mode,
+                    pending=owner.pending,
+                    hash=owner.hash,
+                    next_update=owner.next_update,
+                    modecfgjson=owner.modecfgjson,
+                )
+            return tag
+        # A snapshot can still describe a device without authorizing writes.
+        return max(rows.values(), key=lambda row: row.tag.last_seen).tag
 
     @callback
     def async_reevaluate_ownership(self) -> None:
-        """Re-run the ownership rule after a sibling entry loaded or unloaded."""
-        self.async_set_updated_data(self._visible_tags(list(self.client.tags.values())))
+        """Refresh this entry's view after a sibling loaded or unloaded."""
+        self.async_set_updated_data(self._visible_tags())
 
     @callback
     def async_link_bluetooth_tags(self) -> None:
@@ -351,6 +418,22 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     @callback
     def _handle_tag_update(self, tag: Tag) -> None:
         """Handle a pushed tag update."""
+        if not self.online or (clean := normalized(tag)) is None:
+            return
+        mac = clean.mac
+        home_id = self.mesh.home(mac, self)
+        home = self.mesh.members.get(home_id)
+        changed = self.mesh.observe(self, clean, "client")
+        if home is None or home.data is None:
+            return
+        if not changed:
+            home.async_update_listeners()
+            return
+        home._apply_report(home._current_tag(mac))
+
+    @callback
+    def _apply_report(self, tag: Tag) -> None:
+        """Apply one consolidated update to the original registry entry."""
         if not self._shows(tag):
             self.data.pop(tag.mac, None)
             self.async_update_listeners()
@@ -382,8 +465,9 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         definition still reports, and drawing to it asks the AP again.
         """
         await self.async_get_tag_type(hw_type)
-        for tag in self._awaiting_type.pop(hw_type, {}).values():
-            if self._shows(tag):
+        for mac in self._awaiting_type.pop(hw_type, {}):
+            tag = self._current_tag(mac)
+            if tag.hw_type == hw_type and self._shows(tag):
                 self._async_apply_tag_update(tag, self.data.get(tag.mac))
 
     @callback
@@ -409,7 +493,12 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         ):
             self._async_sync_device(tag)
 
-        self._async_fire_trigger_event(tag)
+        if (
+            previous is None
+            or previous.last_seen < tag.last_seen
+            or previous.wakeup_reason != tag.wakeup_reason
+        ) and self.mesh.route(tag.mac).radio:
+            self._async_fire_trigger_event(tag)
         self.async_update_listeners()
 
     @callback
@@ -421,23 +510,79 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     @callback
     def _handle_connection_change(self, connected: bool) -> None:
         """Handle the WebSocket connecting or dropping."""
+        if not connected:
+            self._session += 1
         if connected == self.online:
             return
-        self.online = connected
-        if not connected:
-            _LOGGER.warning("Lost connection to AP at %s", self.host)
-        else:
-            # It may have rebooted into new firmware, as after an update.
-            self.config_entry.async_create_background_task(
-                self.hass, self._async_refresh_ap_info_after_boot(), "oepl_ap_info"
-            )
-        self.async_update_listeners()
+        if connected:
+            # A socket may now point at another AP after DHCP reassignment.
+            if not self._reloading:
+                self._reloading = True
+                self.hass.async_create_task(self._async_verify_reconnect())
+            return
+        self.online = False
+        self.mesh.disconnect(self)
+        _LOGGER.warning("Lost connection to AP at %s", self.host)
+        for member in self.mesh.members.values():
+            if member.data is not None:
+                member.async_update_listeners()
+
+    @callback
+    def _retry_offline(self, _now: datetime) -> None:
+        """Retry a failed HTTP verification even if the socket stayed open."""
+        if not self.online and self.client.connected:
+            self._handle_connection_change(True)
+
+    async def _async_verify_reconnect(self) -> None:
+        """Verify identity and refresh the snapshot before resuming the session."""
+        session = self._session
+        try:
+            async with asyncio.timeout(30):
+                identity = valid_ap_mac(await self.client.get_ap_mac())
+                if identity != self.ap_mac:
+                    _LOGGER.warning("Unexpected AP identity after reconnect")
+                    return
+                tags = await self.client.get_tags()
+                if (
+                    session != self._session
+                    or self.mesh.members.get(self.config_entry.entry_id) is not self
+                ):
+                    return
+                if self._standby:
+                    # Check all required endpoints before requesting a reload.
+                    # A socket-only recovery must not trigger a reload loop.
+                    await self.client.get_sysinfo()
+                    await self.client.get_ap_config()
+                    self.hass.async_create_task(
+                        self.hass.config_entries.async_reload(
+                            self.config_entry.entry_id
+                        )
+                    )
+                    return
+                self.online = True
+                for tag in tags:
+                    self._handle_tag_update(tag)
+                self.config_entry.async_create_background_task(
+                    self.hass, self._async_refresh_ap_info_after_boot(), "oepl_ap_info"
+                )
+                for member in self.mesh.members.values():
+                    if member.data is not None:
+                        member.async_update_listeners()
+        except OEPLError, TimeoutError:
+            _LOGGER.warning("Could not verify reconnected AP at %s", self.host)
+        finally:
+            self._reloading = False
 
     @callback
     def _handle_ap_item(self, item: Any) -> None:
         """Handle a peer AP announcement by raising a discovery flow."""
         ip = getattr(item, "ip", "")
-        if not ip or ip == self.host:
+        if (
+            not self.online
+            or not ip
+            or ip == self.host
+            or not peer_address(self.host, ip)
+        ):
             return
         if any(
             entry.data.get(CONF_HOST) == ip
@@ -472,7 +617,11 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     async def async_send_tag_command(self, mac: str, command: TagCommand) -> None:
         """Send a command to a tag, surfacing failures to the user."""
         try:
-            await self.client.send_tag_cmd(mac, command)
+            if command is TagCommand.PURGE:
+                raise HomeAssistantError("Bulk purge is not a tag command")
+            content = command in {TagCommand.REFRESH, TagCommand.CLEAR, TagCommand.DEL}
+            async with self.mesh.target(self, mac, content=content) as target:
+                await target.client.send_tag_cmd(mac, command)
         except OEPLError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -507,6 +656,8 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         image: Image,
         *,
         ttl: int = 0,
+        preload_type: int = 0,
+        preload_lut: int = 0,
         lut: LUT | None = None,
     ) -> None:
         """Render *image*, already dithered, on a tag.
@@ -526,15 +677,18 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         configuration. Callers rotate the image themselves instead.
         """
         try:
-            await self.client.tag(mac).upload_image(
-                image,
-                fit="strict",
-                ttl=ttl,
-                lut=lut,
-                dither_mode=DitherMode.NONE,
-                dither=0,
-                content_mode=ContentMode.HOME_ASSISTANT,
-            )
+            async with self.mesh.target(self, mac, content=True) as target:
+                await target.client.tag(mac).upload_image(
+                    image,
+                    fit="strict",
+                    ttl=ttl,
+                    preload_type=preload_type,
+                    preload_lut=preload_lut,
+                    lut=lut,
+                    dither_mode=DitherMode.NONE,
+                    dither=0,
+                    content_mode=ContentMode.HOME_ASSISTANT,
+                )
         except ValueError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -551,7 +705,8 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     async def async_set_led(self, mac: str, pattern: LEDPattern) -> None:
         """Flash a tag's LED."""
         try:
-            await self.client.set_led(mac, pattern)
+            async with self.mesh.target(self, mac) as target:
+                await target.client.set_led(mac, pattern)
         except (OEPLError, ValueError) as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -738,7 +893,22 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         if (tag_type := self._tag_types.get(hw_type)) is not None:
             return tag_type
         try:
-            tag_type = await self.client.get_tag_type(hw_type)
+            source = self
+            if not self.online:
+                source = next(
+                    (
+                        peer
+                        for peer in self.mesh.members.values()
+                        if peer.online
+                        and any(
+                            tag.hw_type == hw_type for tag in peer.client.tags.values()
+                        )
+                    ),
+                    self,
+                )
+                if not source.online:
+                    return None
+            tag_type = await source.client.get_tag_type(hw_type)
         except OEPLError as err:
             _LOGGER.warning("Could not load tag type 0x%02X: %s", hw_type, err)
             return None

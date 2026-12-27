@@ -8,6 +8,7 @@ where discovery cannot reach the AP, such as a separate VLAN.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -46,8 +47,10 @@ from .const import (
     OPT_NFC_DEBOUNCE,
     OPT_REDRAW_AFTER_RESTART,
 )
+from .mesh import valid_ap_mac
 
 _LOGGER = logging.getLogger(__name__)
+_PROBE_TIMEOUT = 10
 
 
 class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -76,12 +79,16 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         client = OEPLClient(host, session=async_get_clientsession(self.hass))
         try:
-            info = await client.get_sysinfo()
-            mac = await client.get_ap_mac()
-        except OEPLError as err:
+            async with asyncio.timeout(_PROBE_TIMEOUT):
+                info = await client.get_sysinfo()
+                mac = valid_ap_mac(await client.get_ap_mac())
+        except (OEPLError, TimeoutError) as err:
             _LOGGER.debug("Could not identify the AP at %s: %s", host, err)
             return None
-        return dr.format_mac(mac), info.alias
+        if mac is None:
+            _LOGGER.debug("Invalid AP identity reported by %s", host)
+            return None
+        return mac, info.alias
 
     def _title(self) -> str:
         """Human-readable entry title.
@@ -103,38 +110,57 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
     # ------------------------------------------------------------------
 
     @callback
-    def _async_adopt_unmigrated_entry(self, mac: str, host: str) -> None:
-        """Re-key a pre-4.0 entry for this Access Point onto its MAC.
+    def _async_adopt_unmigrated_entry(self, mac: str, host: str) -> bool:
+        """Adopt only an unkeyed legacy entry at this host.
 
-        Entries added before 4.0 were keyed on the host, whichever way they
-        were set up: both the manual step and DHCP discovery called
-        ``async_set_unique_id(host)``. Migration replaces that with the MAC,
-        but it needs the MAC from the Access Point, so it only runs once setup
-        has succeeded -- and an unreachable Access Point retries indefinitely,
-        leaving the old key in place for as long as it is down.
-
-        A discovery arriving in that window would match nothing and add a
-        second entry for hardware already configured. Discovery carries the
-        MAC, so the re-key can happen here without a round trip.
+        Return False if the host is already assigned to a different AP.
+        A DHCP lease can be reused by different hardware.
         """
-        for entry in self._async_current_entries():
-            if entry.data.get(CONF_HOST) != host or entry.unique_id == mac:
+        matches = [
+            entry
+            for entry in self._async_current_entries(include_ignore=False)
+            if entry.data.get(CONF_HOST)
+            and _normalise_host(entry.data[CONF_HOST]).lower()
+            == _normalise_host(host).lower()
+        ]
+        if len(matches) > 1:
+            return False
+        for entry in matches:
+            known = valid_ap_mac(entry.data.get(CONF_AP_MAC))
+            keyed = valid_ap_mac(entry.unique_id)
+            if entry.data.get(CONF_AP_MAC) and known is None:
+                return False
+            if (known and known != mac) or (keyed and keyed != mac):
+                return False
+            if not known and not keyed and entry.unique_id not in (None, host):
+                return False
+        for entry in matches:
+            if entry.unique_id == mac:
                 continue
+            # A different entry may already own the MAC at another host.
+            if any(
+                other.entry_id != entry.entry_id
+                and (
+                    other.unique_id == mac
+                    or valid_ap_mac(other.data.get(CONF_AP_MAC)) == mac
+                )
+                for other in self._async_current_entries(include_ignore=False)
+            ):
+                return False
             self.hass.config_entries.async_update_entry(
                 entry, unique_id=mac, data={**entry.data, CONF_AP_MAC: mac}
             )
-            _LOGGER.debug(
-                "Re-keyed pre-4.0 entry %s onto %s before discovery",
-                entry.entry_id,
-                mac,
-            )
+        return True
 
     async def async_step_dhcp(
         self, discovery_info: DhcpServiceInfo
     ) -> ConfigFlowResult:
         """Handle an AP discovered over DHCP."""
-        mac = dr.format_mac(discovery_info.macaddress)
-        self._async_adopt_unmigrated_entry(mac, discovery_info.ip)
+        mac = valid_ap_mac(discovery_info.macaddress)
+        if mac is None:
+            return self.async_abort(reason="cannot_connect")
+        if not self._async_adopt_unmigrated_entry(mac, discovery_info.ip):
+            return self.async_abort(reason="wrong_ap")
         await self.async_set_unique_id(mac)
         # An AP that moved to a new address updates its entry rather than being
         # ignored, which is what keying on the host string used to prevent.
@@ -169,6 +195,8 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cannot_connect")
 
         ap_mac, alias = probed
+        if not self._async_adopt_unmigrated_entry(ap_mac, host):
+            return self.async_abort(reason="wrong_ap")
         await self.async_set_unique_id(ap_mac)
         # See async_step_dhcp: the update listener owns the reload.
         self._abort_if_unique_id_configured(
@@ -190,10 +218,17 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             probed = await self._async_probe(self._host)
-            if probed is None:
+            if (
+                probed is None
+                or probed[0] != self._ap_mac
+                or not self._async_adopt_unmigrated_entry(probed[0], self._host)
+            ):
                 errors["base"] = "cannot_connect"
             else:
                 _, self._alias = probed
+                self._abort_if_unique_id_configured(
+                    updates={CONF_HOST: self._host}, reload_on_update=False
+                )
                 return self.async_create_entry(
                     title=self._title(),
                     data={CONF_HOST: self._host, CONF_AP_MAC: self.unique_id},
@@ -222,6 +257,13 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 ap_mac, alias = probed
+                if not self._async_adopt_unmigrated_entry(ap_mac, host):
+                    errors["base"] = "cannot_connect"
+                    return self.async_show_form(
+                        step_id="user",
+                        data_schema=vol.Schema({vol.Required(CONF_HOST): cv.string}),
+                        errors=errors,
+                    )
                 await self.async_set_unique_id(ap_mac)
                 # See async_step_dhcp: the update listener owns the reload.
                 self._abort_if_unique_id_configured(
@@ -256,6 +298,8 @@ class OpenEPaperLinkConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(ap_mac)
                 # Refuse to repoint an entry at a different physical AP.
                 self._abort_if_unique_id_mismatch(reason="wrong_ap")
+                if not self._async_adopt_unmigrated_entry(ap_mac, host):
+                    return self.async_abort(reason="wrong_ap")
                 # Updating the entry wakes the update listener, which reloads.
                 # Reloading here as well is the deprecated double reload.
                 return self.async_update_and_abort(

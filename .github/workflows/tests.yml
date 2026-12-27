@@ -1,46 +1,34 @@
 name: Tests
-
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          enable-cache: true
-
-      # The Python version comes from requires-python in pyproject.toml, which
-      # tracks what Home Assistant itself supports.
-      - name: Install dependencies
-        run: uv sync --locked
-
+          persist-credentials: false
+      - name: Install pinned uv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv==0.12.1
+          echo "$RUNNER_TEMP/uv/bin" >> "$GITHUB_PATH"
+      - name: Locked minimum environment
+        run: uv sync --locked --python 3.14.2
+      - name: Manifest and dependency metadata
+        run: uv run --locked python scripts/upstream_release.py metadata
       - name: Lint
-        run: uv run ruff check custom_components tests
-
-      - name: Check formatting
-        run: uv run ruff format --check custom_components tests
-
+        run: uv run --locked ruff check custom_components tests scripts
+      - name: Format
+        run: uv run --locked ruff format --check custom_components tests scripts
       - name: Type check
-        run: uv run mypy custom_components
-
-      - name: Run tests
-        run: >-
-          uv run pytest tests
-          --cov=custom_components/open_epaper_link
-          --cov-report=term-missing
-          --cov-report=xml
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v5
-        with:
-          files: coverage.xml
-        continue-on-error: true
+        run: uv run --locked mypy custom_components
+      - name: Pipeline safety checks
+        run: uv run --locked python -m unittest discover -s scripts/tests -v
+      - name: Integration checks
+        run: uv run --locked pytest tests --cov=custom_components/open_epaper_link --cov-report=term-missing

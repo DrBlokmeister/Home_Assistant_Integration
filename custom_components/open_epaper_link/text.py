@@ -80,7 +80,10 @@ class TagAliasText(OpenEPaperLinkTagEntity, TextEntity):
     async def async_set_value(self, value: str) -> None:
         """Rename the tag on the Access Point."""
         try:
-            await self.coordinator.client.set_alias(self._mac, value)
+            async with self.coordinator.mesh.target(
+                self.coordinator, self._mac, content=True
+            ) as target:
+                await target.client.set_alias(self._mac, value)
         except OEPLError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
