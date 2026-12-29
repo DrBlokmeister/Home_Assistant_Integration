@@ -228,6 +228,15 @@ class ReleaseSafetyTests(unittest.TestCase):
             release.verify(self.root, self.output, self.base)["head"], head
         )
 
+    def test_beta_cannot_enter_stable_publisher(self):
+        self.candidate()
+        path = self.output / "metadata.json"
+        metadata = json.loads(path.read_text())
+        metadata["version"] = "4.0.4.3b1"
+        path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(SystemExit, "Invalid fork release version"):
+            release.verify(self.root, self.output, self.base)
+
     def test_wrong_trusted_base_rejected(self):
         self.candidate()
         with self.assertRaisesRegex(SystemExit, "trusted workflow base"):

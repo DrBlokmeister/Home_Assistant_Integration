@@ -6,6 +6,25 @@ This independent fork builds on the official OpenEPaperLink integration under it
 
 The [upstream pin](scripts/upstream_state.json) records the exact official release. Fork versions append a numeric revision to that version. For example, `4.0.4.1` is revision 1 of official `4.0.4`. The current test matrix covers HA Core 2026.11.0 and 2026.12.2 with synthetic APs. Physical radio behavior and migration between Marketplace sources need separate validation.
 
+## Beta 4.0.4.3b1
+
+[Download the beta](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b1) to try the multi-AP changes and [bar charts](docs/drawcustom/bar_chart.md). This prerelease is separate from the stable channel. Follow the backup and upgrade steps below before testing a 3.x migration.
+
+To preview today's electricity prices, use this single element inside the `payload` of `open_epaper_link.drawcustom` with `dry-run: true`. Replace the sensor with your price entity.
+
+```yaml
+- type: bar_chart
+  entity_id: sensor.example_prices
+  attribute: raw_today
+  highlight: now
+  summary: true
+  prefix: "€"
+```
+
+![Example quarter-hour chart using synthetic prices](docs/drawcustom/price-96.png)
+
+A chart also accepts `data: [3, 5, -2]` or `data: [["A", 3], ["B", 5], ["C", -2]]`. The [chart guide](docs/drawcustom/bar_chart.md) includes complete actions, fixed scales and noon-to-noon examples.
+
 ## Requirements
 
 - Home Assistant 2026.11 or newer.
@@ -42,6 +61,8 @@ The [firmware mesh](https://github.com/OpenEPaperLink/OpenEPaperLink/wiki/Multip
 - Freshness ends ten minutes after the expected check-in, at most one hour after the last radio report. The sensor checks expiry every 30 seconds. Writes check immediately. Stale or future records, ambiguous local claims, a changed identity and disconnected routes fail closed. A lost session or uncertain write requires a newer check-in.
 - Radio commands and LEDs use the confirmed local AP. Images, aliases, refresh and clear-pending use the unique current content owner, which may be a peer reporting the same radio. Unknown or competing owners block those writes. Tag firmware additionally requires the radio and owner to coincide and the firmware source to agree. Built-in displays use the verified AP identified by their hardware address.
 - Writes are serialized by tag and rechecked immediately before transport. Read preflight has two attempts of up to five seconds per AP. A repeated upload is blocked, including retries made inside the protocol library. No fallback broadcast occurs. Bluetooth-only entries retain their own paths.
+- AP settings, reboots and firmware operations check the hardware MAC and the active session. Use an AP device for an explicit reboot. If an older `reboot_ap` call targets a tag, it now follows the confirmed radio. A changed route cancels the command. Image dimensions come from the content AP.
+- A cancelled upload can already have reached the AP. Wait for a new check-in before retrying. Built-in displays have no radio check-in, so after an uncertain write they require a verified reconnect or entry reload. After a reconnect, reports missing from the new session cannot authorize a write.
 - Existing `drawcustom` payloads can use `dry-run`, `preload_type`, `preload_lut` and numeric refresh settings. The old LED spellings `flashSpeed1` and `flashCount1` through segment 3 remain supported.
 
 ## Releases and checks

@@ -207,6 +207,9 @@
     "no_release": {
       "message": "Nie znaleziono wydania oprogramowania dla tego punktu dostępowego."
     },
+    "invalid_bar_chart": {
+      "message": "Nieprawidłowy wykres słupkowy ({reason})."
+    },
     "unsafe_tag_route": {
       "message": "Nie można wysłać do tagu {mac}. Sprawdź punkt dostępu i ostatnie połączenie ({reason})."
     },

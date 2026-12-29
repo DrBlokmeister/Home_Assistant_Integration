@@ -3,7 +3,7 @@
 `open_epaper_link.drawcustom` draws an image from a list of elements and sends it to one or more tags, either through their Access Point or directly to ATC tags over Bluetooth.
 
 > **The element reference lives in [odl-renderer](https://github.com/OpenDisplay/odl-renderer/blob/odl-renderer-v0.5.15/README.md).**
-> drawcustom renders the payload with the odl-renderer library, which defines every element type and the fields they share (`visible`, `rotation`, `mirror`, `pivot`, anchors, colours, coordinates). This page covers only what the integration adds: the action and its options, fonts, local files, templates and plots of Home Assistant history.
+> drawcustom uses odl-renderer for native elements and their shared fields. This fork also supports [bar charts from lists and price sensors](bar_chart.md).
 
 <!-- Keep the odl-renderer links on this page in sync with the odl-renderer pin in manifest.json. -->
 
@@ -103,6 +103,7 @@ The integration passes elements to odl-renderer unchanged. See the [odl-renderer
 | `dlimg`             | Image from a URL, a local file or embedded data                        |
 | `qrcode`            | QR code                                                                |
 | `progress_bar`      | Progress bar with optional percentage                                  |
+| `bar_chart`         | [Bars from Y values, X/Y pairs or timed electricity prices](bar_chart.md) |
 | `plot`              | Line chart of Home Assistant history (see [Plots](#plots))             |
 | `diagram`           | Bar chart with labelled axes                                           |
 | `debug_grid`        | Coordinate grid for laying out a payload                               |

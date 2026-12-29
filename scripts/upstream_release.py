@@ -97,10 +97,10 @@ def metadata_check(root: Path) -> None:
     hacs = json.loads((root / "hacs.json").read_text())
     if manifest.get("domain") != "open_epaper_link" or not manifest.get("config_flow"):
         fail("Invalid integration manifest domain/config flow")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*", manifest["version"]):
-        fail(
-            "Fork version must be upstream.major.minor.patch plus numeric fork counter"
-        )
+    if not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*(?:b[1-9][0-9]*)?", manifest["version"]
+    ):
+        fail("Expected upstream version plus fork counter and optional bN")
     if hacs.get("homeassistant") != "2026.11.0":
         fail("HACS minimum must match the locked minimum test environment 2026.11.0")
     import tomllib

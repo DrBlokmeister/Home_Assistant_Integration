@@ -23,21 +23,33 @@ from typing import Any
 
 import probatio as vol
 from epaper_dithering import DitherMode
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
     State,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service import async_extract_entity_ids
-from odl_renderer import SourceKind, SourceNotAllowedError, generate_image
+from homeassistant.util import dt as dt_util
+from odl_renderer import (
+    SourceKind,
+    SourceNotAllowedError,
+    generate_image,
+    should_show_element,
+)
 from oepl import LUT, Color, LEDPattern, LEDSegment, TagCommand, TagType
 from oepl.dithering import as_displayed, dither_for_tag
 from PIL.Image import Image
@@ -45,6 +57,7 @@ from py_atc_ble_oepl import ATCError, FitMode
 from py_atc_ble_oepl import ColorScheme as ATCColorScheme
 
 from .atc_coordinator import ATCConfigEntry, ATCRuntimeData
+from .bar_chart import CHART_TYPES, Element, expand_charts
 from .const import DOMAIN, OPT_CUSTOM_FONT_DIRS, OPT_REDRAW_AFTER_RESTART
 from .coordinator import APCoordinator
 
@@ -373,6 +386,47 @@ async def _async_target_tags(
 # ---------------------------------------------------------------------------
 
 
+def _invalid_chart(reason: str) -> ServiceValidationError:
+    return ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="invalid_bar_chart",
+        translation_placeholders={"reason": reason},
+    )
+
+
+async def _async_chart_sources(call: ServiceCall) -> list[Element]:
+    """Snapshot native list attributes, preserving datetime values and offsets."""
+    result = []
+    for element in call.data["payload"]:
+        if (
+            element.get("type") in CHART_TYPES
+            and should_show_element(element)
+            and ("entity_id" in element or "attribute" in element)
+        ):
+            entity = element.get("entity_id")
+            attribute = element.get("attribute")
+            if (
+                "data" in element
+                or not isinstance(entity, str)
+                or not isinstance(attribute, str)
+            ):
+                raise _invalid_chart("use either data or both entity_id and attribute")
+            if user_id := call.context.user_id:
+                user = await call.hass.auth.async_get_user(user_id)
+                if not user or not user.permissions.check_entity(entity, POLICY_READ):
+                    raise Unauthorized(context=call.context, entity_id=entity)
+            state = call.hass.states.get(entity)
+            if (
+                not state
+                or state.state == STATE_UNAVAILABLE
+                or attribute not in state.attributes
+            ):
+                raise _invalid_chart("price or data attribute unavailable")
+            element = {**element, "data": state.attributes[attribute]}
+        result.append(element)
+    return result
+
+
 async def _async_drawcustom(call: ServiceCall) -> None:
     """Render a payload and send it to each targeted tag.
 
@@ -382,26 +436,37 @@ async def _async_drawcustom(call: ServiceCall) -> None:
     wall of base64 nobody could read or use.
     """
     hass = call.hass
-    elements = call.data["payload"]
+    elements = await _async_chart_sources(call)
 
     rotate: int = call.data["rotate"]
     dry_run = call.data.get("dry-run", call.data.get("dry_run", False))
 
-    for canvas in await _async_canvases(hass, call):
-        # rotate is applied here, not by the device. A quarter turn is laid
-        # out on a transposed canvas and turned back below, so what is sent is
-        # always the panel's own size -- which is not optional: neither the
-        # Access Point nor a tag scales what it is given.
-        if rotate in (90, 270):
-            width, height = canvas.height, canvas.width
-        else:
-            width, height = canvas.width, canvas.height
+    canvases = await _async_canvases(hass, call)
+    drawings: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    now = dt_util.now()
+    # Validate every canvas before the first upload. Targets of the same size
+    # share the layout and the same instant even across a tariff boundary.
+    # Quarter turns use a transposed layout before restoring panel dimensions.
+    sizes = [
+        (canvas.height, canvas.width)
+        if rotate in (90, 270)
+        else (canvas.width, canvas.height)
+        for canvas in canvases
+    ]
+    for width, height in dict.fromkeys(sizes):
+        try:
+            drawings[width, height] = await hass.async_add_executor_job(
+                expand_charts, elements, width, height, now
+            )
+        except ValueError as err:
+            raise _invalid_chart(str(err)) from err
 
+    for canvas, (width, height) in zip(canvases, sizes, strict=True):
         try:
             image = await generate_image(
                 width=width,
                 height=height,
-                elements=elements,
+                elements=drawings[width, height],
                 background=call.data["background"],
                 accent_color=canvas.accent_color,
                 session=async_get_clientsession(hass),
@@ -685,28 +750,24 @@ def _make_deprecated_tag_command(
     return handler
 
 
-async def _async_target_access_points(
-    hass: HomeAssistant, call: ServiceCall
-) -> list[APCoordinator]:
-    """Resolve what a call targets to Access Points, ignoring anything else.
-
-    Each appears once, though targeting an Access Point also targets its
-    display and several of its tags may be targeted.
-    """
-    return list(
-        dict.fromkeys(
-            entry.runtime_data
-            for entry, _ in await _async_targets(hass, call)
-            if isinstance(entry.runtime_data, APCoordinator)
-        )
-    )
-
-
 async def _async_reboot_ap(call: ServiceCall) -> None:
-    """Reboot every targeted Access Point."""
+    """Honor explicit APs and unambiguous legacy tag targets once per AP."""
     _async_raise_deprecated(call.hass, "reboot_ap")
-    for coordinator in await _async_target_access_points(call.hass, call):
-        await coordinator.async_reboot_ap()
+    targets: dict[APCoordinator, list[str]] = {}
+    for entry, mac in await _async_targets(call.hass, call):
+        home = entry.runtime_data
+        if not isinstance(home, APCoordinator):
+            continue
+        if mac is None:
+            targets.setdefault(home, [])
+            continue
+        # A roaming tag is registered on its original entry forever. Resolve
+        # its current radio before considering any reboot, then recheck it
+        # after the final identity probe to catch movement during the call.
+        async with home.mesh.target(home, mac) as radio:
+            targets.setdefault(radio, []).append(mac)
+    for coordinator, tags in targets.items():
+        await coordinator.async_reboot_ap(tags=tuple(tags))
 
 
 async def _async_refresh_tag_types(call: ServiceCall) -> None:

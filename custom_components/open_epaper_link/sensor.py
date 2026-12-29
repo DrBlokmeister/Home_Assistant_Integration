@@ -456,7 +456,15 @@ class ConnectedAPSensor(OpenEPaperLinkTagEntity, SensorEntity):
 
     @callback
     def _expire(self, _now: datetime) -> None:
-        if self.coordinator.mesh.route(self._mac).status == "stale":
+        route = self.coordinator.mesh.route(self._mac)
+        # A mirrored owner can age out before the actual radio. Compare
+        # both fields so this timer only publishes a transition once.
+        state = self.hass.states.get(self.entity_id)
+        if state and (
+            state.attributes.get("status") != route.status
+            or state.attributes.get("content_ap")
+            != (route.content.host if route.content else None)
+        ):
             self.async_write_ha_state()
 
     @property

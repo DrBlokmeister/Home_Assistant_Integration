@@ -303,6 +303,9 @@
     "no_release": {
       "message": "Für diesen Access Point wurde kein Firmware-Release gefunden."
     },
+    "invalid_bar_chart": {
+      "message": "Ungültiges Balkendiagramm ({reason})."
+    },
     "unsafe_tag_route": {
       "message": "Tag {mac} ist nicht erreichbar. Access Point und letzte Meldung prüfen ({reason})."
     },

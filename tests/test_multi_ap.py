@@ -27,6 +27,7 @@ from .conftest import (
     PEER_MAC,
     TAG_MAC,
     make_tag,
+    make_tag_type,
 )
 
 OTHER = "0000000000000002"
@@ -287,6 +288,9 @@ async def test_read_retry_and_inflight_roam(hass, pair):
         await first.async_send_tag_command(TAG_MAC, TagCommand.REBOOT)
     a.send_tag_cmd.assert_awaited_once()
     b.send_tag_cmd.assert_not_awaited()
+    # The failed read on the old AP cannot invalidate a fresh new route.
+    await first.async_send_tag_command(TAG_MAC, TagCommand.REBOOT)
+    b.send_tag_cmd.assert_awaited_once()
 
 
 async def test_v3_connected_ap_migrates_in_place(hass, mock_client):
@@ -511,3 +515,152 @@ async def test_three_aps_no_broadcast_or_fallback(hass, pair):
         await first.async_send_tag_command(TAG_MAC, TagCommand.REBOOT)
     a.send_tag_cmd.assert_not_awaited()
     b.send_tag_cmd.assert_not_awaited()
+
+
+async def test_cancelled_upload_demands_newer_checkin(pair):
+    first, _, a, b = pair
+    started = asyncio.Event()
+
+    async def sending(*_args, **_kwargs):
+        started.set()
+        await asyncio.Future()
+
+    a.upload_image.side_effect = sending
+    image = Image.new("RGB", (296, 128))
+    task = asyncio.create_task(first.async_upload_image(TAG_MAC, image))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(HomeAssistantError):
+        await first.async_upload_image(TAG_MAC, image)
+    a.upload_image.assert_awaited_once()
+    b.upload_image.assert_not_awaited()
+    _push(b, make_tag(TAG_MAC, lastseen=_now() - 1))
+    await first.async_upload_image(TAG_MAC, image)
+    b.upload_image.assert_awaited_once()
+
+
+async def test_display_timeout_waits_for_verified_reconnect(
+    hass, ap_config_entry, mock_client
+):
+    mac = "0000FFEEDDCCBBAA"
+    mock_client.set_tags(make_tag(mac, lastseen=0, hw_type=0xE0))
+    home = await _start(hass, ap_config_entry)
+    image = Image.new("RGB", (296, 128))
+    mock_client.upload_image.side_effect = [TimeoutError, None]
+    for _ in range(2):
+        with pytest.raises(HomeAssistantError):
+            await home.async_upload_image(mac, image)
+        _push(mock_client, make_tag(mac, lastseen=0, hw_type=0xE0))
+    mock_client.upload_image.assert_awaited_once()
+    connection = mock_client.on_connection_change.call_args.args[0]
+    connection(False)
+    connection(True)
+    await hass.async_block_till_done()
+    await home.async_upload_image(mac, image)
+    assert mock_client.upload_image.await_count == 2
+
+
+async def test_reboot_ap_tag_target_follows_confirmed_radio_only(hass, pair):
+    first, _, a, b = pair
+    device = er.async_get(hass).async_get(_sensor(hass, first.config_entry)).device_id
+    _push(b, make_tag(TAG_MAC, lastseen=_now() - 3))
+    await hass.services.async_call(
+        DOMAIN, "reboot_ap", {"device_id": [device]}, blocking=True
+    )
+    b.reboot_ap.assert_awaited_once()
+    b.on_connection_change.call_args.args[0](False)
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN, "reboot_ap", {"device_id": [device]}, blocking=True
+        )
+    b.reboot_ap.assert_awaited_once()
+    a.reboot_ap.assert_not_awaited()
+
+
+async def test_roam_during_last_reboot_probe_rejects_both(hass, pair):
+    first, _, a, b = pair
+    device = er.async_get(hass).async_get(_sensor(hass, first.config_entry)).device_id
+
+    async def roam():
+        if a.get_ap_mac.await_count > 1:
+            _push(b, make_tag(TAG_MAC, lastseen=_now() - 3))
+        return AP_MAC
+
+    a.get_ap_mac.reset_mock()
+    a.get_ap_mac.side_effect = roam
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN, "reboot_ap", {"device_id": [device]}, blocking=True
+        )
+    a.reboot_ap.assert_not_awaited()
+    b.reboot_ap.assert_not_awaited()
+
+
+async def test_content_expires_while_radio_remains_fresh(
+    hass, ap_config_entry, peer_config_entry, mock_client
+):
+    at = _now() - 590
+    mock_client.set_tags(
+        make_tag(
+            TAG_MAC, lastseen=at, nextcheckin=at, is_external=True, ap_ip=PEER_HOST
+        )
+    )
+    mock_client.for_host(PEER_HOST)
+    mock_client.set_tags(
+        make_tag(TAG_MAC, lastseen=at, contentMode=int(ContentMode.REMOTE_AP)),
+        host=PEER_HOST,
+    )
+    await _start(hass, ap_config_entry)
+    await _start(hass, peer_config_entry)
+    sensor = _sensor(hass, ap_config_entry)
+    assert hass.states.get(sensor).attributes["content_ap"] == AP_HOST
+    future = dt_util.utcnow() + timedelta(seconds=45)
+    with patch("homeassistant.util.dt.utcnow", return_value=future):
+        async_fire_time_changed(hass, future)
+        await hass.async_block_till_done()
+        assert hass.states.get(sensor).state == PEER_HOST
+        assert hass.states.get(sensor).attributes["content_ap"] is None
+
+
+async def test_missing_after_reconnect_is_not_a_content_owner(hass, pair):
+    first, _, a, b = pair
+    at = _now() - 3
+    _push(b, make_tag(TAG_MAC, lastseen=at, contentMode=int(ContentMode.REMOTE_AP)))
+    owner = make_tag(TAG_MAC, lastseen=at, is_external=True, ap_ip=PEER_HOST)
+    _push(a, owner)
+    sensor = _sensor(hass, first.config_entry)
+    assert hass.states.get(sensor).attributes["content_ap"] == AP_HOST
+    connection = a.on_connection_change.call_args.args[0]
+    connection(False)
+    a.get_tags.return_value = []
+    connection(True)
+    await hass.async_block_till_done()
+    assert first.online
+    assert hass.states.get(sensor).state == PEER_HOST
+    assert hass.states.get(sensor).attributes["content_ap"] is None
+    with pytest.raises(HomeAssistantError):
+        await first.async_upload_image(TAG_MAC, Image.new("RGB", (296, 128)))
+    a.upload_image.assert_not_awaited()
+    b.upload_image.assert_not_awaited()
+    _push(a, owner)
+    assert hass.states.get(sensor).attributes["content_ap"] == AP_HOST
+
+
+async def test_chart_uses_current_content_ap_geometry(hass, pair):
+    first, second, a, b = pair
+    # Another AP has a different local definition for the same hardware ID.
+    second._tag_types.clear()
+    b.get_tag_type.return_value = make_tag_type(384, 168)
+    _push(b, make_tag(TAG_MAC, lastseen=_now() - 2))
+    device = er.async_get(hass).async_get(_sensor(hass, first.config_entry)).device_id
+    await hass.services.async_call(
+        DOMAIN,
+        "drawcustom",
+        {"device_id": [device], "payload": [{"type": "bar_chart", "data": [1, 2, -1]}]},
+        blocking=True,
+    )
+    b.upload_image.assert_awaited_once()
+    assert b.upload_image.await_args.args[0].size == (384, 168)
+    a.upload_image.assert_not_awaited()

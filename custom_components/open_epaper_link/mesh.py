@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -40,6 +40,13 @@ _WRITE_GUARD: ContextVar[Callable[[ClientRequest], None] | None] = ContextVar(
 )
 
 
+# AP firmware installs can stage several files, interleaved with slow external
+# downloads. Check the original session and identity before each local write.
+_AP_GUARD: ContextVar[Callable[[ClientRequest], Awaitable[None]] | None] = ContextVar(
+    "oepl_ap_write_guard", default=None
+)
+
+
 async def guard_request(
     request: ClientRequest, handler: ClientHandlerType
 ) -> ClientResponse:
@@ -49,11 +56,50 @@ async def guard_request(
         request.method not in {"GET", "HEAD"} or request.url.path == "/led_flash"
     ):
         guard(request)
+    ap_guard = _AP_GUARD.get()
+    mutation = request.method not in {"GET", "HEAD"}
+    if ap_guard and mutation:
+        await ap_guard(request)
     response = await handler(request)
-    if guard is not None and 300 <= response.status < 400:
+    if 300 <= response.status < 400 and (
+        guard or (ap_guard and mutation) or request.url.path == "/get_wifi_config"
+    ):
         response.release()
-        raise HomeAssistantError("Refusing a redirected tag operation")
+        raise OEPLError("Refusing a redirected AP or tag operation")
     return response
+
+
+@asynccontextmanager
+async def ap_write(
+    ap: APCoordinator, *, firmware: bool = False, tags: tuple[str, ...] = ()
+) -> AsyncIterator[None]:
+    """Bind the entire operation to a single verified AP session."""
+    session = ap.session_id
+    origin = URL(f"http://{ap.host}").origin()
+
+    def check() -> None:
+        if not ap.ap_write_current(session) or any(
+            ap.mesh.route(mac).radio is not ap for mac in tags
+        ):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="ap_identity_changed"
+            )
+
+    async def guard(request: ClientRequest) -> None:
+        if request.url.origin() != origin:
+            raise HomeAssistantError("Refusing a write to another AP")
+        check()
+        if firmware:
+            await ap.async_verify_ap_write()
+            check()
+
+    await ap.async_verify_ap_write()
+    check()
+    token = _AP_GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _AP_GUARD.reset(token)
 
 
 def valid_ap_mac(value: object) -> str | None:
@@ -102,6 +148,7 @@ class Report:
     ap: APCoordinator
     tag: Tag
     source: str
+    session: int
 
     @property
     def expires(self) -> int:
@@ -188,18 +235,18 @@ class Mesh:
         previous = rows.get(key)
         now = int(dt_util.utcnow().timestamp())
         if ap.is_ap_display(tag.mac) and not tag.is_external:
-            rows[key] = Report(ap, tag, source)
+            rows[key] = Report(ap, tag, source, ap.session_id)
             return True
         if tag.last_seen <= 0 or tag.last_seen > now:
             # Keep the device visible for diagnosis, never use a bogus
             # timestamp as the high-water mark for a valid check-in.
             if not previous:
-                rows[key] = Report(ap, replace(tag, last_seen=0), source)
+                rows[key] = Report(ap, replace(tag, last_seen=0), source, ap.session_id)
             self.invalidate(tag.mac)
             return previous is None
         if previous and tag.last_seen < previous.tag.last_seen:
             return False
-        new = Report(ap, tag, source)
+        new = Report(ap, tag, source, ap.session_id)
         if (
             previous
             and previous.tag.last_seen > 0
@@ -210,7 +257,11 @@ class Mesh:
                 or previous.tag.is_external != new.tag.is_external
             ):
                 self.invalidate(tag.mac)
-            if previous.tag == tag and previous.ap is ap:
+            if (
+                previous.tag == tag
+                and previous.ap is ap
+                and previous.session == ap.session_id
+            ):
                 return False
         rows[key] = new
         return True
@@ -230,7 +281,9 @@ class Mesh:
         # own verified hardware MAC deterministically identifies this panel.
         for row in rows:
             if row.ap.is_ap_display(mac) and not row.tag.is_external:
-                if self._active(row.ap) and mac not in row.ap.blacklisted_tags:
+                if self._active(row) and mac not in row.ap.blacklisted_tags:
+                    if mac in self.blocked:
+                        return Route("unconfirmed", row)
                     return Route("fresh", row, row.ap)
                 return Route("offline", row)
         latest = max(row.tag.last_seen for row in rows)
@@ -251,7 +304,7 @@ class Mesh:
         now = int(dt_util.utcnow().timestamp())
         if now < latest or now >= chosen.expires:
             return Route("stale", chosen)
-        if not self._active(chosen.ap):
+        if not self._active(chosen):
             return Route("offline", chosen)
         if seen <= self.blocked.get(mac, -1):
             return Route("unconfirmed", chosen)
@@ -268,15 +321,21 @@ class Mesh:
         if len(owners) == 1:
             owner = owners[0]
             if (
-                self._active(owner.ap)
+                self._active(owner)
                 and now < owner.expires
                 and mac not in owner.ap.blacklisted_tags
             ):
                 content = owner.ap
         return Route("fresh", chosen, content)
 
-    def _active(self, ap: APCoordinator) -> bool:
-        return self.members.get(ap.config_entry.entry_id) is ap and ap.online
+    def _active(self, report: Report) -> bool:
+        """A reconnected AP must have reported this tag in the new session."""
+        ap = report.ap
+        return (
+            self.members.get(ap.config_entry.entry_id) is ap
+            and ap.online
+            and report.session == ap.session_id
+        )
 
     def disconnect(self, ap: APCoordinator) -> None:
         """Retain the high-water mark to prevent fallback to an older hub."""
@@ -347,6 +406,7 @@ class Mesh:
                 raise self._error(mac, "firmware_owner")
             if not radio or not target:
                 raise self._error(mac, route.status if not radio else "content")
+            writing = False
             try:
                 if target is not radio:
                     await self._verify(target, mac)
@@ -377,12 +437,19 @@ class Mesh:
                 token = _WRITE_GUARD.set(check_request)
                 try:
                     async with asyncio.timeout(900 if firmware else WRITE_TIMEOUT):
+                        writing = True
                         yield target
                 finally:
                     _WRITE_GUARD.reset(token)
-            except (HomeAssistantError, OEPLError, TimeoutError) as err:
-                self.invalidate(mac)
-                home.async_update_listeners()
+            except (asyncio.CancelledError, Exception) as err:
+                # A cancelled POST may already be on the wire. A failed
+                # read of the previous radio must not poison a newer route.
+                if writing or (
+                    not isinstance(err, asyncio.CancelledError)
+                    and self.route(mac).radio is radio
+                ):
+                    self.invalidate(mac)
+                    home.async_update_listeners()
                 if isinstance(err, TimeoutError):
                     raise self._error(mac, "timeout") from err
                 raise

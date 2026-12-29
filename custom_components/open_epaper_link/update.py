@@ -50,6 +50,7 @@ from .coordinator import (
     ReleaseCoordinator,
 )
 from .entity import ATCEntity, OpenEPaperLinkAPEntity, OpenEPaperLinkTagEntity
+from .mesh import ap_write
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -252,14 +253,15 @@ class APFirmwareUpdate(_ReleaseUpdate):
             share = (progress.percent or 0) * (end - start) // 100
             self._async_progress(start + share)
 
-        await self._async_install(
-            self.coordinator.client.updates.install(
-                release,
-                self.releases.env,
-                repo=self.releases.repo,
-                on_progress=on_progress,
+        async with ap_write(self.coordinator, firmware=True):
+            await self._async_install(
+                self.coordinator.client.updates.install(
+                    release,
+                    self.releases.env,
+                    repo=self.releases.repo,
+                    on_progress=on_progress,
+                )
             )
-        )
 
 
 class RadioFirmwareUpdate(_ReleaseUpdate):
@@ -321,11 +323,12 @@ class RadioFirmwareUpdate(_ReleaseUpdate):
         def on_progress(progress: UpdateProgress) -> None:
             self._async_progress(progress.percent)
 
-        await self._async_install(
-            self.coordinator.client.updates.update_radio(
-                release, info.radio_chip, on_progress=on_progress
+        async with ap_write(self.coordinator, firmware=True):
+            await self._async_install(
+                self.coordinator.client.updates.update_radio(
+                    release, info.radio_chip, on_progress=on_progress
+                )
             )
-        )
         # Flashing the radio does not reboot the Access Point, so nothing else
         # would tell it the radio's version changed.
         await self.coordinator.async_refresh_ap_info()

@@ -63,7 +63,15 @@ from .const import (
     SIGNAL_ENTRIES_CHANGED,
     SIGNAL_TAG_INTERACTION,
 )
-from .mesh import MESH, Mesh, guard_request, normalized, peer_address, valid_ap_mac
+from .mesh import (
+    MESH,
+    Mesh,
+    ap_write,
+    guard_request,
+    normalized,
+    peer_address,
+    valid_ap_mac,
+)
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -74,6 +82,7 @@ _LOGGER = logging.getLogger(__name__)
 # a few seconds on a real Access Point.
 RADIO_REPORT_ATTEMPTS = 6
 RADIO_REPORT_INTERVAL = 5
+AP_WRITE_PROBE_TIMEOUT = 5
 
 type APConfigEntry = ConfigEntry[APCoordinator]
 
@@ -236,6 +245,10 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
             )
         self.mesh.pending.discard(self.config_entry.entry_id)
         self.mesh.members[self.config_entry.entry_id] = self
+        # A verified new session is the recovery boundary for the built-in
+        # display, which never sends an RF check-in of its own.
+        if self.online:
+            self.mesh.blocked.pop(ap_display_mac(self.ap_mac), None)
         for raw in tags:
             if (tag := normalized(raw)) is not None:
                 self.mesh.home(tag.mac, self)
@@ -427,7 +440,8 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         They are let in whether or not the fetch succeeded: a tag without a
         definition still reports, and drawing to it asks the AP again.
         """
-        await self.async_get_tag_type(hw_type)
+        mac = next(iter(self._awaiting_type[hw_type]))
+        await self._type_source(mac).async_get_tag_type(hw_type)
         for mac in self._awaiting_type.pop(hw_type, {}):
             tag = self._current_tag(mac)
             if tag.hw_type == hw_type and self._shows(tag):
@@ -523,6 +537,7 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
                     )
                     return
                 self.online = True
+                self.mesh.blocked.pop(ap_display_mac(self.ap_mac), None)
                 for tag in tags:
                     self._handle_tag_update(tag)
                 self.config_entry.async_create_background_task(
@@ -564,10 +579,49 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
     # Access Point configuration
     # ------------------------------------------------------------------
 
+    @property
+    def session_id(self) -> int:
+        """Generation of the current socket connection."""
+        return self._session
+
+    async def async_verify_ap_write(self) -> None:
+        """Verify the current endpoint before any AP-specific write."""
+        session = self._session
+        if not self.ap_write_current(session):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="ap_identity_changed"
+            )
+        try:
+            async with asyncio.timeout(AP_WRITE_PROBE_TIMEOUT):
+                identity = valid_ap_mac(await self.client.get_ap_mac())
+        except (OEPLError, TimeoutError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="ap_command_failed",
+                translation_placeholders={
+                    "error": str(err) or "identity check timed out"
+                },
+            ) from err
+        if identity != self.ap_mac or not self.ap_write_current(session):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="ap_identity_changed"
+            )
+
+    def ap_write_current(self, session: int) -> bool:
+        """Reject unloaded, offline or replaced coordinators and lost sessions."""
+        return bool(
+            self.ap_mac
+            and self.online
+            and self.client.connected
+            and self._session == session
+            and self.mesh.members.get(self.config_entry.entry_id) is self
+        )
+
     async def async_set_ap_config_item(self, key: str, value: str | int | bool) -> None:
         """Change one Access Point setting and refresh the cached config."""
         try:
-            await self.client.set_ap_config_item(key, value)
+            async with ap_write(self):
+                await self.client.set_ap_config_item(key, value)
             self.ap_config = await self.client.get_ap_config()
         except OEPLError as err:
             raise HomeAssistantError(
@@ -677,10 +731,11 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
                 translation_placeholders={"error": str(err)},
             ) from err
 
-    async def async_reboot_ap(self) -> None:
+    async def async_reboot_ap(self, *, tags: tuple[str, ...] = ()) -> None:
         """Reboot the Access Point."""
         try:
-            await self.client.reboot_ap()
+            async with ap_write(self, tags=tags):
+                await self.client.reboot_ap()
         except OEPLError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -855,23 +910,10 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         """
         if (tag_type := self._tag_types.get(hw_type)) is not None:
             return tag_type
+        if not self.online:
+            return None
         try:
-            source = self
-            if not self.online:
-                source = next(
-                    (
-                        peer
-                        for peer in self.mesh.members.values()
-                        if peer.online
-                        and any(
-                            tag.hw_type == hw_type for tag in peer.client.tags.values()
-                        )
-                    ),
-                    self,
-                )
-                if not source.online:
-                    return None
-            tag_type = await source.client.get_tag_type(hw_type)
+            tag_type = await self.client.get_tag_type(hw_type)
         except OEPLError as err:
             _LOGGER.warning("Could not load tag type 0x%02X: %s", hw_type, err)
             return None
@@ -881,21 +923,31 @@ class APCoordinator(DataUpdateCoordinator[dict[str, Tag]]):
         self._tag_types[hw_type] = tag_type
         return tag_type
 
+    def _type_source(self, mac: str) -> APCoordinator:
+        """Use the definitions on the AP that will receive the image."""
+        route = self.mesh.route(mac)
+        return route.content or route.radio or self
+
     async def async_tag_type(self, mac: str) -> TagType | None:
         """Return the tag type for *mac*, asking the AP if it is not cached."""
         tag = self.data.get(mac)
-        return await self.async_get_tag_type(tag.hw_type) if tag else None
+        return (
+            await self._type_source(mac).async_get_tag_type(tag.hw_type)
+            if tag
+            else None
+        )
 
     async def _async_prefetch_tag_types(self, tags: Iterable[Tag]) -> None:
         """Load the tag type for every distinct hardware type in *tags*."""
-        for hw_type in {tag.hw_type for tag in tags}:
-            await self.async_get_tag_type(hw_type)
+        sources = {(self._type_source(tag.mac), tag.hw_type) for tag in tags}
+        for source, hw_type in sources:
+            await source.async_get_tag_type(hw_type)
 
     @callback
     def tag_type(self, mac: str) -> TagType | None:
         """Return the cached tag type for *mac*, without fetching."""
         tag = self.data.get(mac)
-        return self._tag_types.get(tag.hw_type) if tag else None
+        return self._type_source(mac)._tag_types.get(tag.hw_type) if tag else None
 
     @callback
     def is_ap_display(self, mac: str) -> bool:
