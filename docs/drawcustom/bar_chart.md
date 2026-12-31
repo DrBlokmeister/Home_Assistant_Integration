@@ -85,6 +85,8 @@ Six counts over twelve hours form six two-hour bins. For a line, the first and l
 
 ## Electricity prices from a template
 
+See the [complete 384 × 168 example](large_price_example.md) for a preview-only HA package with daily and noon-to-noon views.
+
 For hourly prices, this template supplies just the Y values. Replace the example entity with yours. The highlight is a zero-based list index.
 
 ```yaml

@@ -1,0 +1,103 @@
+# HA package for a 384 x 168 display. This action only updates its HA preview.
+script:
+  preview_large_price_chart:
+    alias: Preview large electricity price chart
+    mode: queued
+    fields:
+      display_device_id:
+        required: true
+        selector: {device: {integration: open_epaper_link}}
+      price_sensor:
+        description: Quarter-hour prices in EUR/kWh with raw_today and raw_tomorrow.
+        required: true
+        selector: {entity: {domain: sensor}}
+      noon_to_noon:
+        default: false
+        selector: {boolean: {}}
+      auto_scale:
+        default: false
+        selector: {boolean: {}}
+      caption_font:
+        description: Font name relative to the configured font folder.
+        default: ppb.ttf
+        selector: {text: {}}
+      sleep_duration:
+        default: 600
+        selector: {number: {min: 0, max: 86400, mode: box, unit_of_measurement: s}}
+    sequence:
+      - condition: template
+        value_template: "{{ device_attr(display_device_id, 'name') is not none and is_number(states(price_sensor)) }}"
+      - variables:
+          shift: "{{ noon_to_noon | default(false) }}"
+          scale: "{{ auto_scale | default(false) }}"
+          clock: "{{ as_timestamp(now()) }}"
+          origin: "{{ as_timestamp(today_at('12:00' if shift else '00:00')) }}"
+          finish: "{{ as_timestamp(today_at('12:00' if shift else '00:00') + timedelta(days=1)) }}"
+          slot: "{{ ((clock - origin) / 900) | int if origin <= clock < finish else none }}"
+          # Only pass a list of numbers to the generic chart.
+          prices: >-
+            {% set today = state_attr(price_sensor, 'raw_today') or [] %}
+            {% set tomorrow = state_attr(price_sensor, 'raw_tomorrow') or [] %}
+            {% set rows = today + tomorrow if shift else today %}
+            {% set ns = namespace(values=[]) %}
+            {% for row in rows %}
+              {% set t = as_timestamp(row.start, 0) %}
+              {% if origin <= t < finish and t == origin + 900 * (ns.values | length)
+                    and as_timestamp(row.end, 0) == t + 900 and is_number(row.value) %}
+                {% set ns.values = ns.values + [row.value | float] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.values }}
+      # Skip incomplete forecasts instead of displaying invented zero prices.
+      - condition: template
+        value_template: "{{ prices | length * 900 == finish - origin }}"
+      - variables:
+          low: "{{ ([0] + prices) | min if scale else 0 }}"
+          high: "{{ ([0.50] + prices) | max if scale else 0.50 }}"
+          step: >-
+            {{ ((high * 10) | round(0, 'ceil') - (low * 10) | round(0, 'floor') + 4) // 5 }}
+      - action: open_epaper_link.drawcustom
+        target:
+          device_id: "{{ display_device_id }}"
+        data:
+          dry-run: true
+          background: white
+          rotate: 0
+          dither: 2
+          ttl: "{{ sleep_duration | default(600) | int(600) }}"
+          payload:
+            - type: chart
+              data: "{{ prices }}"
+              width: 374
+              interval_minutes: 15
+              start_hour: "{{ 12 if shift else 0 }}"
+              labels: >-
+                {% if prices | length == 96 %}{{ none }}{% else %}
+                  {{ range(origin | int, finish | int, 900) | map('timestamp_custom', '%H:%M', true) | list }}
+                {% endif %}
+              highlight: "{{ slot }}"
+              highlight_color: red
+              prefix: "€"
+              decimals: 2
+              y_min: "{{ ((low * 10 / step) | round(0, 'floor')) * step / 10 }}"
+              y_max: "{{ ((high * 10 / step) | round(0, 'ceil')) * step / 10 }}"
+            - &caption
+              type: text
+              value: "{{ (clock // 900 * 900) | timestamp_custom('%H:%M', true) }}"
+              x: "{{ 65 if low < 0 else 52 }}"
+              "y": 12
+              anchor: lt
+              size: 16
+              color: red
+              stroke_fill: white
+              stroke_width: 2
+              font: "{{ caption_font | default('ppb.ttf') }}"
+            - {<<: *caption, "y": 142, anchor: lb, value: "{{ clock | timestamp_custom('%b %d', true) }}"}
+            - &summary
+              <<: *caption
+              x: 373
+              "y": 3
+              anchor: rt
+              value: "Max: €{{ '%.2f' | format(prices | max) }}"
+            - {<<: *summary, "y": 19, value: "Min: €{{ '%.2f' | format(prices | min) }}"}
+            - {<<: *summary, "y": 35, value: "Current: €{{ '%.2f' | format(states(price_sensor) | float) }}"}
