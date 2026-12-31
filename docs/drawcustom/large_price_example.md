@@ -4,7 +4,7 @@
 
 | Before | After |
 | --- | --- |
-| ![Existing noon-to-noon layout recreated with synthetic prices](price-transition-before.png) | ![Candidate noon-to-noon preview on the same series](price-transition.png) |
+| ![Existing noon-to-noon layout recreated with synthetic prices](price-transition-before.png) | ![Beta noon-to-noon preview on the same series](price-transition.png) |
 | 1,037 lines in the transition script, 124 drawing elements | 103 lines for the entire reusable package, 6 drawing elements |
 
 Both images show the same synthetic prices at 18:37 local time, with the 18:30 interval in red. The first is a reconstruction of the existing payload with its fonts and the current renderer. The second is the actual Home Assistant dry-run preview with the bundled font. Neither image is a photograph of a tag.
@@ -48,7 +48,7 @@ The complete package also checks the time window, handles daylight saving, selec
 
 ## Preview it
 
-Use the local 4.0.4.3b2 candidate in a test instance. The generic `chart` element is absent from 3.x and the published 4.0.4.3b1 beta. Follow the [3.x migration guide](../upgrade-from-3.md) before considering a production upgrade. Retain the existing entries, registry and automations.
+Use [beta 4.0.4.3b2](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b2) in a test instance. The generic `chart` element is absent from 3.x and the published 4.0.4.3b1 beta. Follow the [3.x migration guide](../upgrade-from-3.md) before considering a production upgrade. Retain the existing entries, registry and automations.
 
 Load [large_price_example.yaml](large_price_example.yaml) as an HA package. If using a split scripts file, copy just the mapping under `script:`. Reload scripts. Run **Preview large electricity price chart** with a 384 × 168 tag and the quarter-hour price sensor. The input must provide EUR/kWh, a numeric current state and `raw_today` records with `start`, `end` and `value`. The noon view also needs `raw_tomorrow`. The separate hourly sensor for smaller tags has a different interval.
 

@@ -8,7 +8,7 @@ The [upstream pin](scripts/upstream_state.json) records the exact official relea
 
 ## Draw charts from your own data
 
-This local 4.0.4.3b2 candidate adds a single `chart` element to `open_epaper_link.drawcustom`. Use a list of Y values for equally spaced bars.
+[Beta 4.0.4.3b2](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b2) adds a single `chart` element to `open_epaper_link.drawcustom`. Use a list of Y values for equally spaced bars.
 
 ```yaml
 - type: chart
@@ -29,7 +29,17 @@ For a line, supply the measurement positions as X values. Unequal distances are 
 
 ![Weekday bars](docs/drawcustom/chart-orders.png) ![Irregular measurements](docs/drawcustom/chart-cooling.png)
 
-The [chart guide](docs/drawcustom/bar_chart.md) covers X/Y pairs, numeric bar placement, Jinja lists, electricity prices and previewing with `dry-run: true`. The [published beta](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b1) supports the older `bar_chart` syntax. Its X values are category labels. The candidate retains those calls, native `diagram` and recorder-backed `plot`.
+The [chart guide](docs/drawcustom/bar_chart.md) covers X/Y pairs, numeric bar placement and Jinja lists. Existing `bar_chart`, `barchart`, `diagram` and recorder-backed `plot` calls still work.
+
+### Before and after · electricity prices
+
+The [worked example](docs/drawcustom/large_price_example.md) replaces 96 individually positioned bars with one chart. The [103-line preview package](docs/drawcustom/large_price_example.yaml) includes daily and noon-to-noon views, automatic scaling and five text labels.
+
+| Before · 1,037 lines and 124 elements | After · 103 lines and 6 elements |
+| --- | --- |
+| ![Reconstructed noon-to-noon layout](docs/drawcustom/price-transition-before.png) | ![Home Assistant dry-run preview](docs/drawcustom/price-transition.png) |
+
+Both previews use the same synthetic prices on a 384 × 168 canvas. The [full comparison](docs/drawcustom/large_price_example.md) includes YAML excerpts, the negative-price view and migration instructions.
 
 ## Requirements
 
