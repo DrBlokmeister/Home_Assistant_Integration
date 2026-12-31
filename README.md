@@ -6,24 +6,30 @@ This independent fork builds on the official OpenEPaperLink integration under it
 
 The [upstream pin](scripts/upstream_state.json) records the exact official release. Fork versions append a numeric revision to that version. For example, `4.0.4.1` is revision 1 of official `4.0.4`. The current test matrix covers HA Core 2026.11.0 and 2026.12.2 with synthetic APs. Physical radio behavior and migration between Marketplace sources need separate validation.
 
-## Beta 4.0.4.3b1
+## Draw charts from your own data
 
-[Download the beta](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b1) to try the multi-AP changes and [bar charts](docs/drawcustom/bar_chart.md). This prerelease is separate from the stable channel. Follow the backup and upgrade steps below before testing a 3.x migration.
-
-To preview today's electricity prices, use this single element inside the `payload` of `open_epaper_link.drawcustom` with `dry-run: true`. Replace the sensor with your price entity.
+This local 4.0.4.3b2 candidate adds a single `chart` element to `open_epaper_link.drawcustom`. Use a list of Y values for equally spaced bars.
 
 ```yaml
-- type: bar_chart
-  entity_id: sensor.example_prices
-  attribute: raw_today
-  highlight: now
-  summary: true
-  prefix: "€"
+- type: chart
+  data: [8, 13, 6, 16, 11, 4, 9]
+  labels: [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+  highlight: 3
 ```
 
-![Example quarter-hour chart using synthetic prices](docs/drawcustom/price-96.png)
+For a line, supply the measurement positions as X values. Unequal distances are preserved.
 
-A chart also accepts `data: [3, 5, -2]` or `data: [["A", 3], ["B", 5], ["C", -2]]`. The [chart guide](docs/drawcustom/bar_chart.md) includes complete actions, fixed scales and noon-to-noon examples.
+```yaml
+- type: chart
+  kind: line
+  data:
+    x: [0, 1, 3, 7, 12, 20, 30]
+    y: [83, 74, 63, 51, 43, 36, 32]
+```
+
+![Weekday bars](docs/drawcustom/chart-orders.png) ![Irregular measurements](docs/drawcustom/chart-cooling.png)
+
+The [chart guide](docs/drawcustom/bar_chart.md) covers X/Y pairs, numeric bar placement, Jinja lists, electricity prices and previewing with `dry-run: true`. The [published beta](https://github.com/DrBlokmeister/Home_Assistant_Integration/releases/tag/4.0.4.3b1) supports the older `bar_chart` syntax. Its X values are category labels. The candidate retains those calls, native `diagram` and recorder-backed `plot`.
 
 ## Requirements
 

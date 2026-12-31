@@ -208,7 +208,7 @@
       "message": "Não foi encontrada nenhuma versão de firmware para este Access Point."
     },
     "invalid_bar_chart": {
-      "message": "Gráfico de barras inválido ({reason})."
+      "message": "Gráfico inválido ({reason})."
     },
     "unsafe_tag_route": {
       "message": "Não foi possível enviar para a etiqueta {mac}. Verifique o ponto de acesso e a última ligação ({reason})."

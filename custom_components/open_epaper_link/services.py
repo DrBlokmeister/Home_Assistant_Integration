@@ -421,7 +421,7 @@ async def _async_chart_sources(call: ServiceCall) -> list[Element]:
                 or state.state == STATE_UNAVAILABLE
                 or attribute not in state.attributes
             ):
-                raise _invalid_chart("price or data attribute unavailable")
+                raise _invalid_chart("data attribute unavailable")
             element = {**element, "data": state.attributes[attribute]}
         result.append(element)
     return result

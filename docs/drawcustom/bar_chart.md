@@ -1,10 +1,10 @@
-# Bar charts for drawcustom
+# Drawing charts from values
 
-The fork adds `type: bar_chart` (also `barchart`) to `open_epaper_link.drawcustom` in 4.0.4.3b1. It draws one equally spaced bar per list item in the supplied order. No recorder data, custom font or chart macro is required.
+Use `type: chart` in a `drawcustom` payload. Supply your own values directly or with a Home Assistant template. Each chart draws one series. It needs no recorder history or sensor-specific configuration.
 
-## Today's electricity prices
+## Start with Y values
 
-Choose your tag as the target and replace the example sensor with the entity that has the `raw_today` attribute. This action reads the list directly so native datetimes keep their time zone. Leave `dry-run` enabled to inspect the image entity first. Changing it to `false` sends the drawing.
+Choose a tag and run this action to preview the chart on its image entity. Keep `dry-run: true` while checking your layout. Setting it to `false` sends the drawing.
 
 ```yaml
 action: open_epaper_link.drawcustom
@@ -13,79 +13,135 @@ target:
 data:
   dry-run: true
   payload:
-    - type: bar_chart
-      entity_id: sensor.example_prices
-      attribute: raw_today
-      highlight: now
-      summary: true
-      prefix: "€"
+    - type: chart
+      data: [8, 13, 6, 16, 11, 4, 9]
+      labels: [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+      highlight: 3
 ```
 
-The same action fits hourly and quarter-hourly lists. These previews use synthetic prices.
+![Orders by weekday, with Thursday highlighted](chart-orders.png)
 
-| 24 hourly slots, 296 × 128 | 96 quarter-hour slots, 384 × 168 |
-| --- | --- |
-| ![Hourly prices with a negative midday dip and the 18:00 slot highlighted](price-24.png) | ![Quarter-hour prices with a negative midday dip and the 18:15 slot highlighted](price-96.png) |
+The previews use synthetic data and a separate title element. To reproduce a title, place a `text` element at `x: 2`, `y: 2`, `size: 14` before the chart and give the chart `y: 21`.
 
-Each timed record must have `start`, `end` and `value`. Times can be timezone-aware datetimes or ISO strings with offsets. The chart uses the Home Assistant time zone for labels and compares absolute instants for the highlight, including repeated hours. It includes the start and excludes the end. Use `raw_tomorrow` for the next day. If no interval contains the current time, no bar is selected. Schedule the action at price changes to refresh the image. A chart shows a snapshot of the data at draw time.
+## Line with irregular X spacing
 
-The prefix labels the supplied prices. It does not convert currency or units. Prices auto-scale around zero. For a fixed range add `y_min: -0.10` and `y_max: 0.50`. Bars outside the range are clipped and the summary retains the actual prices.
-
-## Supply your own values
-
-Replace the chart element in the example with one of these. With Y values alone, labels start at zero. Set `interval_minutes` to label time slots and `start_hour` to choose their starting hour.
+Replace the chart element with the following to draw a cooling test. Minutes 0 and 1 sit much closer than minutes 20 and 30. A line can have a Y range that excludes zero.
 
 ```yaml
-- type: bar_chart
-  data: [0.21, 0.18, -0.02, 0.11, 0.25, 0.31]
-  interval_minutes: 60
-  start_hour: 12
-  highlight: 2
-  prefix: "€"
-  summary: true
-```
-
-X/Y pairs and maps use category labels. X values are neither sorted nor interpreted as distances. Repeated labels have their own slots.
-
-```yaml
-- type: bar_chart
+- type: chart
+  kind: line
   data:
-    - ["Mon", 12]
-    - ["Tue", 8]
-    - {x: "Wed", y: 17}
-    - ["Thu", null]
-    - ["Fri", 13]
+    x: [0, 1, 3, 7, 12, 20, 30]
+    y: [83, 74, 63, 51, 43, 36, 32]
+  y_min: 25
+  y_max: 85
+  highlight: 3
+```
+
+![Temperature at irregular measurement times](chart-cooling.png)
+
+The two lists can come from independent Jinja expressions. These three inputs describe the same series when `minutes` is `[0, 1, 5]` and `measurements` is `[12, 15, 11]`.
+
+```yaml
+data:
+  x: "{{ minutes }}"
+  y: "{{ measurements }}"
+```
+
+```yaml
+data: [[0, 12], [1, 15], [5, 11]]
+```
+
+```yaml
+data: [{x: 0, y: 12}, {x: 1, y: 15}, {x: 5, y: 11}]
+```
+
+## Place bars on a numeric X axis
+
+Bar charts default to equally spaced categories, even when their labels are numbers. Use `x_scale: linear` for actual X coordinates. Here each bar spans one kilometre and is centered on the measured distance. Negative changes extend downward.
+
+```yaml
+- type: chart
+  data: [[1, 4], [3, -2], [7, 6], [9, -4], [14, 3]]
+  x_scale: linear
+  x_min: 0
+  x_max: 15
+  bar_width: 1
   highlight: 2
 ```
 
-Templates that return a list also work. For a sensor with values but no usable timestamps, this example creates a noon-to-noon plot from two ordinary 96-slot days. Run it only when both lists are complete. For daylight-saving transitions, prefer timed records.
+![Elevation changes at irregular distances](chart-survey.png)
+
+## Give Y values an X range
+
+Six counts over twelve hours form six two-hour bins. For a line, the first and last samples instead sit on the two endpoints.
 
 ```yaml
-- type: bar_chart
-  data: >-
-    {% set today = state_attr('sensor.example_prices', 'today') or [] %}
-    {% set tomorrow = state_attr('sensor.example_prices', 'tomorrow') or [] %}
-    {{ today[48:] + tomorrow[:48] if today | length == 96 and tomorrow | length == 96 else [] }}
-  interval_minutes: 15
-  start_hour: 12
-  prefix: "€"
-  summary: true
+- type: chart
+  data: [2, 4, 1, 6, 3, 5]
+  x_min: 6
+  x_max: 18
 ```
 
-## Options
+## Electricity prices from a template
+
+For hourly prices, this template supplies just the Y values. Replace the example entity with yours. The highlight is a zero-based list index.
+
+```yaml
+- type: chart
+  data: >-
+    {{ (state_attr('sensor.example_prices', 'raw_today') or [])
+       | map(attribute='value') | list }}
+  interval_minutes: 60
+  highlight: "{{ now().hour }}"
+  prefix: "€"
+  decimals: 2
+```
+
+![Hourly prices with negative midday values](chart-prices.png)
+
+For a normal 96-slot day use `interval_minutes: 15` and `highlight: "{{ now().hour * 4 + now().minute // 15 }}"`. With an existing list variable simply use `data: "{{ prices }}"`. Use `summary: true` to show the minimum, maximum and selected value. For a fixed scale add `y_min: -0.10` and `y_max: 0.50`. The prefix labels the supplied values without converting units.
+
+For a noon-to-noon plot using two complete 96-slot lists, replace `data` with the template below, set `start_hour: 12`, use a 15-minute interval and omit the highlight or supply the index in the combined list.
+
+```yaml
+data: >-
+  {% set today = state_attr('sensor.example_prices', 'today') or [] %}
+  {% set tomorrow = state_attr('sensor.example_prices', 'tomorrow') or [] %}
+  {{ today[48:] + tomorrow[:48] if today | length == 96 and tomorrow | length == 96 else [] }}
+```
+
+### Optional timed records
+
+On daylight-saving transition days, clock arithmetic can select the wrong index. If a list has `start`, `end` and `value` fields, use `highlight: now`. Supply records directly with timezone-aware ISO strings, or read a list attribute containing native datetimes as in the earlier beta.
+
+```yaml
+- type: chart
+  entity_id: sensor.example_prices
+  attribute: raw_today
+  highlight: now
+  summary: true
+  prefix: "€"
+```
+
+This form requires read permission and replaces `data`. Each interval starts inclusively and ends exclusively. Labels use Home Assistant's time zone. Selection compares absolute instants, including repeated hours. If no interval contains the current time, no bar is selected. Schedule a redraw to refresh the image.
+
+## Options and limits
 
 | Field | Behavior |
 | --- | --- |
-| `data` | List or JSON array of numeric Y values, X/Y pairs, X/Y maps or timed records. Numeric strings work. A null Y keeps an empty slot. |
-| `entity_id`, `attribute` | Use both in place of `data` to read a list directly. The caller needs read access. |
-| `highlight` | Optional zero-based index or `now` for timed records. Selection also draws a small marker under the plot when axes are on. |
-| `interval_minutes`, `start_hour` | Optional clock labels for plain values. The first slot starts at midnight by default. |
-| `x`, `y`, `width`, `height` | Pixel bounds within the action's rotated layout. Defaults to the remaining canvas from the top left. Leave space for a title or a date by increasing `y`. |
-| `y_min`, `y_max` | Optional numeric limits. The range must include zero. |
-| `summary`, `axes` | The summary is off by default. It shows the minimum and maximum, plus the highlighted slot and value when present. Axes and grid are on by default. |
-| `prefix`, `decimals` | Optional label prefix and decimal places (0–10). The default precision follows the scale, with at least two decimals when a prefix is present. |
-| `fill`, `highlight_color` | Bar and selection colors. Defaults are `black` and the panel's `accent`. |
-| `gap` | Space after each bar in pixels. Defaults to one pixel when at least three pixels per slot are available, otherwise zero. |
-| `visible` | Uses the same visibility rule as the other drawcustom elements. |
+| `kind` | `bar` by default, or `line`. Existing `bar_chart` and `barchart` elements remain supported. Native `diagram` and recorder-backed `plot` are unchanged. |
+| `data` | List of Y values, X/Y pairs, X/Y maps, a mapping with `x` and `y` arrays of equal length, or timed records. Numeric strings work. A null Y keeps an empty slot and breaks a line. |
+| `x_scale` | `category` keeps input order and repeated labels. `linear` requires strictly increasing numeric X coordinates for explicit pairs. Lines default to linear, bars to category. Explicit X bounds or bar width imply linear. |
+| `x_min`, `x_max` | With implicit X, labels span these bounds. With explicit X, bounds must contain all sample centers. Omitted bounds fit the series. |
+| `bar_width`, `gap` | Numeric bars use X units and default to 80% of the smallest X spacing. Width cannot exceed that spacing. Bar edges clip at the plot boundary. Equally spaced bars instead use `gap` in pixels, normally one pixel when space permits. |
+| `labels` | Optional list of display labels, one per point. Positions stay the same. Crowded labels are skipped. |
+| `y_min`, `y_max` | Optional fixed limits. Bars auto-scale to include zero, lines to the data. A fixed range clips the drawing. Summary values retain the original numbers. |
+| `axes`, `summary` | Axes and grid default on. The summary defaults off. |
+| `highlight`, `fill`, `highlight_color` | Select a zero-based index or `now` for timed records. Series and selection default to `black` and the panel's `accent`. |
+| `prefix`, `decimals` | Optional Y label prefix and decimal places (0–10). Default precision follows the scale with at least two decimals when a prefix is present. |
+| `interval_minutes`, `start_hour` | Clock labels for equally spaced Y values starting at midnight by default. Use instead of numeric X bounds. |
+| `x`, `y`, `width`, `height` | Pixel bounds within the action's rotated layout. Defaults to the remaining canvas from the top left. The nested `data.x` and `data.y` lists contain samples. |
+| `visible` | Uses the same visibility rule as other drawcustom elements. |
 
-Labels thin out as space gets tight. Bars never merge. Empty or entirely missing series, invalid numbers, overlapping current intervals and charts too large for the available pixels raise an action error before any target gets an upload. Use `axes: false` for a compact sparkline-style chart. Other payload elements can be painted before and after the chart.
+A bar needs at least one pixel. Lines accept up to 4096 samples. Invalid, empty or entirely missing series, overlapping current intervals and bars that cannot fit raise an action error before any target gets an upload.

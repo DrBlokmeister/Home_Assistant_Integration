@@ -450,7 +450,7 @@
       "message": "The Access Point rejected the command for this tag: {error}."
     },
     "invalid_bar_chart": {
-      "message": "Invalid bar chart ({reason})."
+      "message": "Invalid chart ({reason})."
     },
     "path_not_allowed": {
       "message": "{path} is not in an allowed directory. Add it to allowlist_external_dirs in your configuration."

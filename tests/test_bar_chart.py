@@ -1,4 +1,4 @@
-"""Exercise price charts through both ODL and Home Assistant's action path."""
+"""Exercise charts through the renderer and Home Assistant actions."""
 
 import itertools
 from datetime import UTC, datetime, timedelta
@@ -197,7 +197,7 @@ async def test_raw_price_template_through_ha_dry_run(
     hass.states.async_set("sensor.example_prices", "0.3", {"raw_today": data})
     payload = [
         {
-            "type": "bar_chart",
+            "type": "chart" if "data" in source else "bar_chart",
             **source,
             "prefix": "€",
             "decimals": 2,
@@ -293,4 +293,188 @@ async def test_every_chart_validated_before_first_upload(
         )
     send.assert_not_awaited()
     preview.assert_not_called()
+    mock_client.upload_image.assert_not_awaited()
+
+
+def _chart(data, **options):
+    return expand_charts([{"type": "chart", "data": data, **options}], 301, 121, NOW)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [[-2, -1], [-1, 1], [8, 0]],
+        [{"x": -2, "y": -1}, {"x": -1, "y": 1}, {"x": 8, "y": 0}],
+        {"x": [-2, -1, 8], "y": [-1, 1, 0]},
+    ],
+)
+async def test_irregular_x_spacing_in_all_input_forms(data):
+    elements = _chart(data, kind="line", axes=False, y_min=-1, y_max=1)
+    lines = [
+        (e["x_start"], e["y_start"], e["x_end"], e["y_end"])
+        for e in elements
+        if e["type"] == "line"
+    ]
+    assert lines == [(0, 120, 30, 0), (30, 0, 300, 60)]
+    image = (await generate_image(301, 121, elements)).convert("RGB")
+    assert image.getpixel((30, 0)) == (0, 0, 0)
+    assert image.getpixel((150, 0)) == (255, 255, 255)
+
+
+def test_numeric_bar_positions_width_and_categorical_default():
+    data = {"x": [1, 2, 9], "y": [-1, 2, 3]}
+
+    def extents(**options):
+        return [(e["x_start"], e["x_end"]) for e in _chart(data, axes=False, **options)]
+
+    assert extents(gap=1) == [(0, 98), (100, 198), (200, 299)]
+    assert extents(x_scale="linear", bar_width=0.5, x_min=0, x_max=10) == [
+        (23, 37),
+        (53, 67),
+        (263, 277),
+    ]
+
+
+def test_line_clips_at_intersections_and_breaks_at_null():
+    elements = _chart(
+        [10, 14, None, 12, 10], kind="line", axes=False, y_min=11, y_max=13
+    )
+    lines = [
+        (e["x_start"], e["y_start"], e["x_end"], e["y_end"])
+        for e in elements
+        if e["type"] == "line"
+    ]
+    assert lines == [(19, 120, 56, 0), (225, 60, 263, 120)]
+    assert len([e for e in elements if e["type"] == "rectangle"]) == 1
+
+
+def test_axis_labels_and_implicit_domains():
+    def labels(data, **options):
+        return [
+            e["value"]
+            for e in _chart(data, **options)
+            if e.get("anchor") in ("mt", "rt")
+        ]
+
+    assert labels([2, 4, 6], kind="line", x_min=-5, x_max=5) == ["-5", "0", "5"]
+    assert labels([2, 4, 6], x_min=0, x_max=12) == ["0", "4", "8", "12"]
+    assert labels([2, 4, 6], labels=["A", "B", "C"]) == ["A", "B", "C"]
+    assert labels(
+        {"x": [1, 3, 7], "y": [1, 2, 3]}, kind="line", labels=["A", "B", "C"]
+    ) == ["A", "B", "C"]
+    assert _chart([42], kind="line")
+    assert _chart([-3, -3], kind="line")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"data": {"x": [1, 2], "y": [2]}},
+        {"data": [[1, 2], [1, 3]], "x_scale": "linear"},
+        {"data": [[1, 2], [0, 3]], "kind": "line"},
+        {"data": [[0, 2], [3, 4]], "x_max": 2},
+        {"data": [[0, 2], [1, 4]], "bar_width": 2},
+        {"data": [1, 2], "bar_width": 1},
+        {"data": [[1, 2], 3], "kind": "line"},
+        {"data": [[float("inf"), 2]], "kind": "line"},
+        {"data": [1, 2], "labels": ["A"]},
+        {"data": [1, 2], "x_min": 10, "x_max": 10},
+        {"data": [1, 2], "kind": "scatter"},
+        {"data": [1, 2], "x_scale": "log"},
+    ],
+)
+def test_invalid_generic_options(options):
+    with pytest.raises(ValueError):
+        _chart(**options)
+
+
+def test_native_elements_pass_through_unchanged():
+    native = [
+        {"type": "plot", "duration": 1800, "data": [{"entity": "sensor.example"}]},
+        {"type": "diagram", "x": 0, "bars": {"values": "A,3;B,8", "color": "black"}},
+    ]
+    assert expand_charts(native, 301, 121, NOW) == native
+
+
+async def test_yaml_separate_templated_arrays_through_drawcustom(
+    hass, ap_config_entry, mock_client
+):
+    import yaml
+
+    device = await _setup_tag(hass, ap_config_entry)
+    config = yaml.safe_load("""
+action: open_epaper_link.drawcustom
+data:
+  dry-run: true
+  payload:
+    - type: chart
+      kind: line
+      axes: false
+      y_min: -1
+      y_max: 1
+      data:
+        x: "{{ minutes }}"
+        y: "{{ measurements }}"
+""")
+    config["target"] = {"device_id": device}
+    await async_call_from_config(
+        hass,
+        config,
+        blocking=True,
+        variables={"minutes": [0, 1, 5], "measurements": [-1, 1, 0]},
+    )
+    image = Image.open(BytesIO(ap_config_entry.runtime_data.preview(TAG_MAC))).convert(
+        "RGB"
+    )
+    assert image.getpixel((59, 0)) == (0, 0, 0)
+    assert image.getpixel((148, 0)) == (255, 255, 255)
+    mock_client.upload_image.assert_not_awaited()
+
+
+async def test_chart_with_native_plot_and_diagram(hass, ap_config_entry, mock_client):
+    """The renderer still resolves native plot history in a mixed payload."""
+    from custom_components.open_epaper_link.services import HADataProvider
+
+    device = await _setup_tag(hass, ap_config_entry)
+    payload = [
+        {
+            "type": "diagram",
+            "x": 0,
+            "height": 40,
+            "width": 110,
+            "bars": {"values": "A,3;B,8", "color": "black"},
+        },
+        {
+            "type": "plot",
+            "duration": 1800,
+            "data": [{"entity": "sensor.example"}],
+            "x_start": 120,
+            "x_end": 295,
+            "y_start": 1,
+            "y_end": 55,
+        },
+        {"type": "chart", "kind": "line", "y": 64, "data": [3, 2, 4]},
+    ]
+
+    async def history(_self, entities, start, end):
+        assert entities == ["sensor.example"]
+        return {
+            "sensor.example": [
+                {"state": "3", "last_changed": start.isoformat()},
+                {"state": "5", "last_changed": end.isoformat()},
+            ]
+        }
+
+    with patch.object(HADataProvider, "get_history", history):
+        await hass.services.async_call(
+            DOMAIN,
+            "drawcustom",
+            {"device_id": [device], "dry-run": True, "payload": payload},
+            blocking=True,
+        )
+    image = Image.open(BytesIO(ap_config_entry.runtime_data.preview(TAG_MAC))).convert(
+        "RGB"
+    )
+    for box in [(0, 0, 110, 40), (120, 0, 296, 56), (0, 64, 296, 128)]:
+        assert len(image.crop(box).getcolors()) >= 2
     mock_client.upload_image.assert_not_awaited()

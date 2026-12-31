@@ -3,7 +3,7 @@
 `open_epaper_link.drawcustom` draws an image from a list of elements and sends it to one or more tags, either through their Access Point or directly to ATC tags over Bluetooth.
 
 > **The element reference lives in [odl-renderer](https://github.com/OpenDisplay/odl-renderer/blob/odl-renderer-v0.5.15/README.md).**
-> drawcustom uses odl-renderer for native elements and their shared fields. This fork also supports [bar charts from lists and price sensors](bar_chart.md).
+> drawcustom uses odl-renderer for native elements and their shared fields. This fork also supports [bar and line charts from values](bar_chart.md).
 
 <!-- Keep the odl-renderer links on this page in sync with the odl-renderer pin in manifest.json. -->
 
@@ -103,12 +103,13 @@ The integration passes elements to odl-renderer unchanged. See the [odl-renderer
 | `dlimg`             | Image from a URL, a local file or embedded data                        |
 | `qrcode`            | QR code                                                                |
 | `progress_bar`      | Progress bar with optional percentage                                  |
-| `bar_chart`         | [Bars from Y values, X/Y pairs or timed electricity prices](bar_chart.md) |
+| `chart`             | [Bar or line chart from Y values or X/Y data](bar_chart.md) |
+| `bar_chart`         | Compatibility name for a chart with equally spaced bars by default |
 | `plot`              | Line chart of Home Assistant history (see [Plots](#plots))             |
 | `diagram`           | Bar chart with labelled axes                                           |
 | `debug_grid`        | Coordinate grid for laying out a payload                               |
 
-Every element also takes `visible`, `rotation`, `mirror` and `pivot`, and positions can be given in pixels or percent with an [anchor](https://github.com/OpenDisplay/odl-renderer/blob/odl-renderer-v0.5.15/README.md#anchor).
+Native renderer elements also take `visible`, `rotation`, `mirror` and `pivot`, and positions can be given in pixels or percent with an [anchor](https://github.com/OpenDisplay/odl-renderer/blob/odl-renderer-v0.5.15/README.md#anchor).
 
 ## Fonts
 
